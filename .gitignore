@@ -1,0 +1,25 @@
+# Entorno virtual
+.venv/
+
+# Archivos temporales de Python
+__pycache__/
+*.py[cod]
+
+# Variables de entorno y credenciales
+.env
+
+# Base de datos SQLite local
+db.sqlite3
+
+# Artefactos generados por Cantra
+backend/media/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Pruebas y cobertura
+.pytest_cache/
+.coverage
+htmlcov/
