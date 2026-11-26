@@ -1,6 +1,12 @@
 # Cantra
 
-Aplicación para la trazabilidad de la alimentación de caninos. Arquitectura: React/TypeScript, Django REST Framework, PostgreSQL y Scikit-learn (Isolation Forest).
+Cantra es una aplicación web para la trazabilidad y supervisión de la alimentación de perros en establecimientos de cuidado canino. Permite al personal consultar la agenda diaria y registrar las comidas realizadas; los administradores pueden gestionar usuarios, caninos, restricciones alimentarias, planes y estancias, además de supervisar el historial y los reportes.
+
+La aplicación conserva las versiones de los horarios y el historial de actividades, permite revisar correcciones y exportar reportes a Excel. Incluye una herramienta de apoyo para señalar posibles patrones inusuales mediante Isolation Forest; sus alertas sirven para la supervisión y no constituyen diagnósticos veterinarios ni recomendaciones de dieta.
+
+**Arquitectura:** frontend React + TypeScript, backend Django REST Framework, PostgreSQL y Scikit-learn.
+
+GitHub contiene el código fuente, no la base de datos ni los registros de una instalación. Cada persona debe conectar Cantra a su propia base PostgreSQL local o a una instancia compartida configurada por el equipo.
 
 ## Requisitos
 
@@ -11,9 +17,19 @@ Aplicación para la trazabilidad de la alimentación de caninos. Arquitectura: R
 
 ## Configuración local desde cero (Windows PowerShell)
 
-### 1. Crear la base de datos
+### 1. Descargar el proyecto
 
-En una instalación nueva, crea un usuario dedicado y una base de datos propiedad de ese usuario desde `psql` como administrador de PostgreSQL. Introduce la contraseña en el prompt, no en un comando compartido:
+Desde PowerShell:
+
+```powershell
+Set-Location "$HOME\Documents"
+git clone https://github.com/aleeBecerra/Cantra.git
+Set-Location Cantra
+```
+
+### 2. Crear la base de datos
+
+Si la persona ya tiene PostgreSQL configurado con un rol y base para Cantra, puede reutilizarlos. Si no, abre SQL Shell (psql) o una terminal con `psql` y conéctate como administrador de PostgreSQL, por ejemplo, con el usuario `postgres`. En una instalación nueva, ejecuta estos comandos dentro de `psql` para crear un usuario dedicado y su base de datos:
 
 ```sql
 CREATE ROLE cantra_user LOGIN;
@@ -21,18 +37,19 @@ CREATE ROLE cantra_user LOGIN;
 CREATE DATABASE cantra_db OWNER cantra_user;
 ```
 
-La migración instala la extensión `btree_gist`; el usuario de la base debe poder crear esa extensión. No uses otra base de datos para Cantra.
+Luego sal de `psql` con `\q`. Si el rol o la base ya existen, no repitas estos comandos; confirma los datos de conexión con quien administre PostgreSQL. La migración instala la extensión `btree_gist`; el usuario de la base debe poder crear esa extensión. No uses otra base de datos para Cantra.
 
-### 2. Crear entorno Python y variables de entorno
+### 3. Crear entorno Python y variables de entorno
 
 Desde la raíz del proyecto:
 
 ```powershell
 py -3.12 -m venv .venv
 Copy-Item backend\.env.example backend\.env
+notepad backend\.env
 ```
 
-Edita `backend\.env` localmente y sustituye los marcadores de `SECRET_KEY` y `DB_PASSWORD`. Para generar una clave local:
+En el Bloc de notas, reemplaza el marcador de `DB_PASSWORD` con la contraseña elegida para `cantra_user` y el de `SECRET_KEY` con una clave generada localmente. Para generarla:
 
 ```powershell
 .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(50))"
@@ -42,7 +59,7 @@ Edita `backend\.env` localmente y sustituye los marcadores de `SECRET_KEY` y `DB
 
 `DEBUG=true` en el ejemplo es solo para desarrollo local por HTTP. Si reutilizas un `backend\.env` existente, comprueba este valor: con `DEBUG=false`, Django marca las cookies de sesión/CSRF como `Secure` y el navegador no las enviará por HTTP. En despliegues HTTPS, usa `DEBUG=false`, configura `ALLOWED_HOSTS` y los orígenes permitidos, y mantén las cookies seguras.
 
-### 3. Instalar dependencias y preparar el backend
+### 4. Instalar dependencias y preparar el backend
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
@@ -55,9 +72,9 @@ Edita `backend\.env` localmente y sustituye los marcadores de `SECRET_KEY` y `DB
 
 `migrate` crea las tablas de Django y Cantra. El primer superusuario tiene acceso de Administrador. Mantén el backend activo mientras uses la interfaz.
 
-### 4. Instalar y ejecutar el frontend
+### 5. Instalar y ejecutar el frontend
 
-En una segunda terminal:
+En una segunda terminal, desde la raíz de la carpeta clonada:
 
 ```powershell
 Set-Location frontend
