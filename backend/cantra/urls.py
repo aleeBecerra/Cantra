@@ -17,6 +17,8 @@ from .views import (
     LoginView,
     LogoutView,
     ModelEvaluationView,
+    ModelActivationView,
+    ModelConfigurationView,
     ModelManagementView,
     PlanAndStayCreateView,
     PlanDetailView,
@@ -72,6 +74,12 @@ urlpatterns = [
         name='anomaly-review',
     ),
     path('modelos/', ModelManagementView.as_view(), name='models'),
+    path('modelos/configuracion/', ModelConfigurationView.as_view(), name='model-configuration'),
+    path(
+        'modelos/<int:model_id>/activar/',
+        ModelActivationView.as_view(),
+        name='model-activate',
+    ),
     path(
         'modelos/<int:model_id>/evaluaciones/',
         ModelEvaluationView.as_view(),

@@ -1,5 +1,6 @@
 from datetime import date, datetime, time, timedelta
 
+from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model, login, logout
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
@@ -23,6 +24,7 @@ from .models import (
     PlanAlimentacion,
     PuntuacionAnomalia,
     RestriccionCanina,
+    RevisionAnomalia,
     SnapshotCaracteristicas,
 )
 from .permissions import AdminOnly, AuthenticatedReadOnly, CantraAuthenticated
@@ -47,6 +49,7 @@ from .serializers import (
 )
 from .services import (
     ADMIN_GROUP,
+    activate_anomaly_model,
     correct_activity,
     create_plan,
     create_plan_with_stay,
@@ -566,6 +569,18 @@ class DashboardView(APIView):
         categories = {'pendiente': [], 'realizada': [], 'retrasada': []}
         for activity in activities:
             categories[activity.categoria_panel].append(activity)
+        active_model = ModeloAnomalia.objects.filter(activo=True).first()
+        anomaly_count = 0
+        if (
+            _admin(request.user)
+            and active_model
+            and active_model.estado_operativo == ModeloAnomalia.Estado.ACTIVO
+        ):
+            anomaly_count = PuntuacionAnomalia.objects.filter(
+                modelo=active_model,
+                puntuacion__lt=F('modelo__umbral'),
+                revision__isnull=True,
+            ).count()
         return Response({
             'fecha': today,
             'caninos_total': Canino.objects.count(),
@@ -573,14 +588,11 @@ class DashboardView(APIView):
                 **{name: len(items) for name, items in categories.items()},
                 'programadas': len(activities),
             },
-            'anomalias_pendientes': (
-                PuntuacionAnomalia.objects.filter(
-                    puntuacion__lt=F('modelo__umbral'),
-                    revision__isnull=True,
-                ).count()
-                if _admin(request.user)
-                else None
+            'anomalias_pendientes': anomaly_count if _admin(request.user) else None,
+            'alertas_operativas': sum(
+                activity.alerta_operativa_retraso for activity in activities
             ),
+            'limite_retraso_operativo_minutos': settings.CANTRA_OPERATIONAL_DELAY_MINUTES,
             'actividades': ActivitySerializer(activities, many=True).data,
         })
 
@@ -661,9 +673,15 @@ class AnomalyListView(APIView):
             'modelo',
         ).prefetch_related('revision').order_by('-calculada_en')
         if request.query_params.get('pendientes') == 'true':
-            scores = scores.filter(
-                puntuacion__lt=F('modelo__umbral')
-            ).filter(revision__isnull=True)
+            active_model = ModeloAnomalia.objects.filter(activo=True).first()
+            if not active_model or active_model.estado_operativo != ModeloAnomalia.Estado.ACTIVO:
+                scores = scores.none()
+            else:
+                scores = scores.filter(
+                    modelo=active_model,
+                    puntuacion__lt=F('modelo__umbral'),
+                    revision__isnull=True,
+                )
         return Response(AnomalyScoreSerializer(scores, many=True).data)
 
 
@@ -695,12 +713,15 @@ class ModelManagementView(APIView):
     def post(self, request):
         version = request.data.get('version')
         parameters = request.data.get('parametros', {})
+        experimental = request.data.get('experimental', False)
         if not isinstance(version, str) or not version.strip():
             raise ValidationError({'version': 'Indique una versión del modelo.'})
         if not isinstance(parameters, dict):
             raise ValidationError({'parametros': 'Debe ser un objeto JSON.'})
+        if type(experimental) is not bool:
+            raise ValidationError({'experimental': 'Debe ser un valor booleano.'})
         try:
-            model = train_anomaly_model(version.strip(), parameters)
+            model = train_anomaly_model(version.strip(), parameters, experimental)
         except (DjangoValidationError, TypeError, ValueError) as exc:
             _raise_validation(exc)
         except IntegrityError as exc:
@@ -708,31 +729,54 @@ class ModelManagementView(APIView):
         return Response(ModelSerializer(model).data, status=status.HTTP_201_CREATED)
 
 
+class ModelConfigurationView(APIView):
+    permission_classes = [AdminOnly]
+
+    def get(self, request):
+        return Response({
+            'minimo_actividades_entrenamiento': settings.CANTRA_ML_MIN_TRAINING_ACTIVITIES,
+            'minimo_patrones_entrenamiento_distintos': settings.CANTRA_ML_MIN_DISTINCT_TRAINING_PATTERNS,
+            'minimo_actividades_calibracion': settings.CANTRA_ML_MIN_CALIBRATION_ACTIVITIES,
+            'minimo_actividades_prueba': settings.CANTRA_ML_MIN_TEST_ACTIVITIES,
+            'minimo_etiquetas_evaluacion': settings.CANTRA_ML_MIN_EVALUATION_LABELS,
+            'tasa_objetivo_alertas': settings.CANTRA_ML_TARGET_FALSE_ALERT_RATE,
+            'limite_retraso_operativo_minutos': settings.CANTRA_OPERATIONAL_DELAY_MINUTES,
+        })
+
+
 class ModelEvaluationView(APIView):
     permission_classes = [AdminOnly]
 
     def get(self, request, model_id):
         model = ModeloAnomalia.objects.get(pk=model_id)
-        scores = PuntuacionAnomalia.objects.filter(
-            modelo=model,
-            revision__isnull=False,
-        ).select_related(
+        scores = PuntuacionAnomalia.objects.filter(modelo=model).select_related(
             'snapshot__actividad__horario_plan__version_plan__plan__canino',
             'snapshot__actividad__version_plan_snapshot__plan__canino',
             'snapshot__actividad__estancia__canino',
-            'revision',
-        )
+        ).prefetch_related('revision')
+        test_ids = (model.conjunto_prueba_uri or '').removeprefix('snapshot_ids:')
+        if test_ids:
+            scores = scores.filter(snapshot_id__in=test_ids.split(','))
+        else:
+            scores = scores.filter(revision__isnull=False)
+        snapshots = []
+        for score in scores.order_by('snapshot__calculado_en', 'snapshot_id'):
+            try:
+                decision = score.revision.decision
+            except RevisionAnomalia.DoesNotExist:
+                decision = None
+            snapshots.append({
+                'id': score.snapshot_id,
+                'score_id': score.id,
+                'actividad_id': score.snapshot.actividad_id,
+                'canino': score.snapshot.actividad.canino.nombre,
+                'decision': decision,
+                'puntuacion': score.puntuacion,
+                'clasificacion': score.clasificacion,
+            })
         return Response({
             'modelo': ModelSerializer(model).data,
-            'snapshots': [
-                {
-                    'id': score.snapshot_id,
-                    'actividad_id': score.snapshot.actividad_id,
-                    'canino': score.snapshot.actividad.canino.nombre,
-                    'decision': score.revision.decision,
-                }
-                for score in scores
-            ],
+            'snapshots': snapshots,
         })
 
     def post(self, request, model_id):
@@ -760,4 +804,26 @@ class ModelEvaluationView(APIView):
             'precision': evaluation.precision_score,
             'recall': evaluation.recall,
             'f1': evaluation.f1_score,
+            'balanced_accuracy': evaluation.balanced_accuracy,
+            'roc_auc': evaluation.roc_auc,
+            'metricas_confiables': evaluation.metricas_confiables,
+            'motivo_confiabilidad': evaluation.motivo_confiabilidad,
+            'matriz_confusion': {
+                'verdaderos_positivos': evaluation.true_positive,
+                'falsos_positivos': evaluation.false_positive,
+                'verdaderos_negativos': evaluation.true_negative,
+                'falsos_negativos': evaluation.false_negative,
+            },
         }, status=status.HTTP_201_CREATED)
+
+
+class ModelActivationView(APIView):
+    permission_classes = [AdminOnly]
+
+    def post(self, request, model_id):
+        model = ModeloAnomalia.objects.get(pk=model_id)
+        try:
+            model = activate_anomaly_model(model, request.user)
+        except DjangoValidationError as exc:
+            _raise_validation(exc)
+        return Response(ModelSerializer(model).data)

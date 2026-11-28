@@ -327,6 +327,14 @@ class ActivitySerializer(serializers.ModelSerializer):
     responsable_nombre = serializers.CharField(source='responsable.username', read_only=True)
     cancelada_por_nombre = serializers.CharField(source='cancelada_por.username', read_only=True)
     categoria_panel = serializers.CharField(read_only=True)
+    alerta_operativa_retraso = serializers.BooleanField(read_only=True)
+    minutos_retraso_operativo = serializers.FloatField(read_only=True)
+    limite_retraso_operativo_minutos = serializers.SerializerMethodField()
+
+    def get_limite_retraso_operativo_minutos(self, activity):
+        from django.conf import settings
+
+        return settings.CANTRA_OPERATIONAL_DELAY_MINUTES
 
     class Meta:
         model = ActividadAlimentacion
@@ -334,6 +342,8 @@ class ActivitySerializer(serializers.ModelSerializer):
             'id', 'horario_plan', 'estancia', 'version_horario', 'version_plan_snapshot',
             'canino_id', 'canino_nombre', 'version_plan',
             'dia_semana_iso', 'hora_local', 'programada_para', 'estado', 'categoria_panel',
+            'alerta_operativa_retraso', 'minutos_retraso_operativo',
+            'limite_retraso_operativo_minutos',
             'ejecutada_en', 'responsable', 'responsable_nombre', 'observaciones',
             'motivo_retraso', 'cancelada_en', 'cancelada_por', 'cancelada_por_nombre',
             'generada_en',
@@ -381,6 +391,8 @@ class AnomalyScoreSerializer(serializers.ModelSerializer):
         read_only=True,
     )
     modelo_version = serializers.CharField(source='modelo.version', read_only=True)
+    modelo_estado = serializers.CharField(source='modelo.estado_operativo', read_only=True)
+    umbral = serializers.FloatField(source='modelo.umbral', read_only=True, allow_null=True)
     revision = serializers.SerializerMethodField()
 
     class Meta:
@@ -388,7 +400,7 @@ class AnomalyScoreSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'snapshot', 'actividad_id', 'canino_nombre', 'actividad_programada',
             'actividad_estado', 'modelo', 'modelo_version', 'puntuacion', 'clasificacion',
-            'calculada_en', 'revision',
+            'modelo_estado', 'umbral', 'calculada_en', 'revision',
         ]
 
     def get_revision(self, score):
@@ -415,13 +427,28 @@ class AnomalyReviewSerializer(serializers.Serializer):
 
 
 class ModelSerializer(serializers.ModelSerializer):
+    estado = serializers.CharField(source='estado_operativo', read_only=True)
+    actividades_entrenamiento_distintas = serializers.IntegerField(read_only=True)
+    evaluacion_confiable = serializers.SerializerMethodField()
+
+    def get_evaluacion_confiable(self, model):
+        return model.evaluaciones.filter(metricas_confiables=True).exists()
+
     class Meta:
         model = ModeloAnomalia
         fields = [
             'id', 'version', 'algoritmo', 'metodo_puntuacion', 'version_esquema',
-            'parametros', 'preprocesamiento', 'umbral', 'entrenado_en', 'artefacto_uri',
+            'parametros', 'preprocesamiento', 'umbral', 'metodo_calibracion',
+            'tasa_objetivo_alertas', 'entrenado_en', 'artefacto_uri',
             'artefacto_sha256', 'conjunto_entrenamiento_uri',
-            'conjunto_entrenamiento_sha256', 'cantidad_entrenamiento', 'activo',
+            'conjunto_entrenamiento_sha256', 'cantidad_entrenamiento',
+            'cantidad_actividades_entrenamiento', 'actividades_entrenamiento_distintas',
+            'cantidad_patrones_entrenamiento_distintos',
+            'conjunto_calibracion_uri', 'conjunto_calibracion_sha256',
+            'cantidad_calibracion', 'conjunto_prueba_uri', 'conjunto_prueba_sha256',
+            'cantidad_prueba', 'estado_ciclo', 'estado', 'evaluacion_confiable',
+            'version_predecesora',
+            'activado_en', 'activado_por', 'activo',
         ]
         read_only_fields = fields
 

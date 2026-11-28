@@ -694,6 +694,24 @@ class ActividadAlimentacion(models.Model):
             return 'retrasada'
         return 'pendiente'
 
+    @property
+    def minutos_retraso_operativo(self):
+        if self.estado == self.Estado.PENDIENTE:
+            reference = timezone.now()
+        elif self.estado == self.Estado.REALIZADA_CON_RETRASO:
+            reference = self.ejecutada_en
+        else:
+            return 0.0
+        if reference is None:
+            return 0.0
+        return max(0.0, (reference - self.programada_para).total_seconds() / 60)
+
+    @property
+    def alerta_operativa_retraso(self):
+        if self.estado == self.Estado.CANCELADA:
+            return False
+        return self.minutos_retraso_operativo >= settings.CANTRA_OPERATIONAL_DELAY_MINUTES
+
 
 class CambioActividad(models.Model):
     actividad = models.ForeignKey(
@@ -774,21 +792,60 @@ class SnapshotCaracteristicas(models.Model):
 
 
 class ModeloAnomalia(models.Model):
-    VERSION_ESQUEMA = 'cantra-v1'
+    VERSION_ESQUEMA_LEGACY = 'cantra-v1'
+    VERSION_ESQUEMA_SIGNED_OFFSET = 'cantra-v2'
+    VERSION_ESQUEMA_SIGNED_MAGNITUDE = 'cantra-v3'
+    VERSION_ESQUEMA = 'cantra-v4'
+
+    class Estado(models.TextChoices):
+        CANDIDATO = 'candidato', 'Candidato'
+        ACTIVO = 'activo', 'Activo'
+        INACTIVO = 'inactivo', 'Inactivo'
 
     version = models.CharField(max_length=50, unique=True)
     algoritmo = models.CharField(max_length=30, default='IsolationForest')
     metodo_puntuacion = models.CharField(max_length=30, default='decision_function')
-    version_esquema = models.CharField(max_length=50, default=VERSION_ESQUEMA)
+    version_esquema = models.CharField(max_length=50, default=VERSION_ESQUEMA_LEGACY)
     parametros = models.JSONField(default=dict)
     preprocesamiento = models.JSONField(default=dict)
-    umbral = models.FloatField(default=0.0)
+    umbral = models.FloatField(default=0.0, null=True, blank=True)
+    metodo_calibracion = models.CharField(max_length=50, null=True, blank=True)
+    tasa_objetivo_alertas = models.FloatField(null=True, blank=True)
     entrenado_en = models.DateTimeField()
     artefacto_uri = models.TextField()
     artefacto_sha256 = models.CharField(max_length=64)
     conjunto_entrenamiento_uri = models.TextField(null=True, blank=True)
     conjunto_entrenamiento_sha256 = models.CharField(max_length=64, null=True, blank=True)
     cantidad_entrenamiento = models.PositiveIntegerField(null=True, blank=True)
+    cantidad_actividades_entrenamiento = models.PositiveIntegerField(null=True, blank=True)
+    cantidad_patrones_entrenamiento_distintos = models.PositiveIntegerField(null=True, blank=True)
+    conjunto_calibracion_uri = models.TextField(null=True, blank=True)
+    conjunto_calibracion_sha256 = models.CharField(max_length=64, null=True, blank=True)
+    cantidad_calibracion = models.PositiveIntegerField(null=True, blank=True)
+    conjunto_prueba_uri = models.TextField(null=True, blank=True)
+    conjunto_prueba_sha256 = models.CharField(max_length=64, null=True, blank=True)
+    cantidad_prueba = models.PositiveIntegerField(null=True, blank=True)
+    estado_ciclo = models.CharField(
+        max_length=12,
+        choices=Estado.choices,
+        null=True,
+        blank=True,
+    )
+    version_predecesora = models.ForeignKey(
+        'self',
+        on_delete=models.PROTECT,
+        related_name='versiones_derivadas',
+        null=True,
+        blank=True,
+    )
+    activado_en = models.DateTimeField(null=True, blank=True)
+    activado_por = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='modelos_anomalia_activados',
+        null=True,
+        blank=True,
+    )
     activo = models.BooleanField(default=False)
 
     class Meta:
@@ -814,6 +871,12 @@ class ModeloAnomalia(models.Model):
         super().clean()
         if self.umbral is not None and not math.isfinite(self.umbral):
             raise ValidationError({'umbral': 'El umbral debe ser un valor finito.'})
+        if self.tasa_objetivo_alertas is not None and not (
+            0 < self.tasa_objetivo_alertas <= 0.5
+        ):
+            raise ValidationError({
+                'tasa_objetivo_alertas': 'La tasa debe ser mayor que 0 y como máximo 0.5.',
+            })
         if not re.fullmatch(r'[0-9a-f]{64}', self.artefacto_sha256 or ''):
             raise ValidationError({'artefacto_sha256': 'Se requiere un SHA-256 hexadecimal válido.'})
         training_fields = (
@@ -833,6 +896,41 @@ class ModeloAnomalia(models.Model):
             raise ValidationError(
                 {'conjunto_entrenamiento_sha256': 'Se requiere un SHA-256 hexadecimal válido.'}
             )
+        for field in ('conjunto_calibracion_sha256', 'conjunto_prueba_sha256'):
+            digest = getattr(self, field)
+            if digest is not None and not re.fullmatch(r'[0-9a-f]{64}', digest):
+                raise ValidationError({field: 'Se requiere un SHA-256 hexadecimal válido.'})
+
+    @property
+    def actividades_entrenamiento_distintas(self):
+        if self.cantidad_actividades_entrenamiento is not None:
+            return self.cantidad_actividades_entrenamiento
+        if not (self.conjunto_entrenamiento_uri or '').startswith('snapshot_ids:'):
+            return 0
+        snapshot_ids = self.conjunto_entrenamiento_uri.removeprefix('snapshot_ids:').split(',')
+        return SnapshotCaracteristicas.objects.filter(
+            pk__in=snapshot_ids,
+        ).values('actividad_id').distinct().count()
+
+    @property
+    def estado_operativo(self):
+        suficiente = (
+            self.actividades_entrenamiento_distintas
+            >= settings.CANTRA_ML_MIN_TRAINING_ACTIVITIES
+            and (self.cantidad_patrones_entrenamiento_distintos or 0)
+            >= settings.CANTRA_ML_MIN_DISTINCT_TRAINING_PATTERNS
+            and (self.cantidad_calibracion or 0)
+            >= settings.CANTRA_ML_MIN_CALIBRATION_ACTIVITIES
+            and (self.cantidad_prueba or 0)
+            >= settings.CANTRA_ML_MIN_TEST_ACTIVITIES
+            and self.umbral is not None
+            and bool(self.metodo_calibracion)
+        )
+        if not suficiente:
+            return 'insuficiente'
+        if self.estado_ciclo:
+            return self.estado_ciclo
+        return self.Estado.ACTIVO if self.activo else self.Estado.INACTIVO
 
     def save(self, *args, **kwargs):
         if self.pk:
@@ -845,12 +943,23 @@ class ModeloAnomalia(models.Model):
                 'parametros',
                 'preprocesamiento',
                 'umbral',
+                'metodo_calibracion',
+                'tasa_objetivo_alertas',
                 'entrenado_en',
                 'artefacto_uri',
                 'artefacto_sha256',
                 'conjunto_entrenamiento_uri',
                 'conjunto_entrenamiento_sha256',
                 'cantidad_entrenamiento',
+                'cantidad_actividades_entrenamiento',
+                'cantidad_patrones_entrenamiento_distintos',
+                'conjunto_calibracion_uri',
+                'conjunto_calibracion_sha256',
+                'cantidad_calibracion',
+                'conjunto_prueba_uri',
+                'conjunto_prueba_sha256',
+                'cantidad_prueba',
+                'version_predecesora_id',
             )
             if any(getattr(old, field) != getattr(self, field) for field in immutable_fields):
                 raise ValidationError('Las versiones de modelo y su umbral son inmutables.')
@@ -957,6 +1066,14 @@ class EvaluacionModelo(models.Model):
     precision_score = models.DecimalField(max_digits=6, decimal_places=5, null=True, blank=True)
     recall = models.DecimalField(max_digits=6, decimal_places=5, null=True, blank=True)
     f1_score = models.DecimalField(max_digits=6, decimal_places=5, null=True, blank=True)
+    balanced_accuracy = models.DecimalField(max_digits=6, decimal_places=5, null=True, blank=True)
+    roc_auc = models.DecimalField(max_digits=6, decimal_places=5, null=True, blank=True)
+    metricas_confiables = models.BooleanField(null=True, blank=True)
+    motivo_confiabilidad = models.TextField(null=True, blank=True)
+    true_positive = models.PositiveIntegerField(null=True, blank=True)
+    false_positive = models.PositiveIntegerField(null=True, blank=True)
+    true_negative = models.PositiveIntegerField(null=True, blank=True)
+    false_negative = models.PositiveIntegerField(null=True, blank=True)
 
     class Meta:
         db_table = 'evaluacion_modelo'

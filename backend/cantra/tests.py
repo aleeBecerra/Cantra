@@ -30,15 +30,24 @@ from .models import (
 )
 from .services import (
     correct_activity,
+    activate_anomaly_model,
     create_plan,
     deactivate_plan,
     generate_activities,
     evaluate_anomaly_model,
+    feature_values,
     record_execution,
+    score_snapshot,
     create_stay,
     revise_plan,
     revise_stay_schedule,
+    review_anomaly,
     train_anomaly_model,
+)
+from .synthetic_model import (
+    FEATURE_NAMES,
+    generate_synthetic_records,
+    synthetic_partition_counts,
 )
 
 
@@ -193,6 +202,134 @@ class FeedingWorkflowTests(TestCase):
         self.assertGreater(result.ejecutada_en, result.programada_para)
         self.assertEqual(result.motivo_retraso, 'Demora operativa')
         self.assertEqual(result.snapshots.count(), 1)
+        snapshot = result.snapshots.get()
+        self.assertEqual(snapshot.version_esquema, ModeloAnomalia.VERSION_ESQUEMA)
+        self.assertGreater(snapshot.valores['temporal_offset_minutes'], 0)
+        self.assertNotIn('delay_minutes', snapshot.valores)
+
+    def test_signed_temporal_feature_distinguishes_early_on_time_and_late(self):
+        scheduled = timezone.now()
+        activity = self.create_activity(scheduled)
+        pending_features = feature_values(activity)
+        self.assertEqual(pending_features['is_executed'], 0.0)
+        self.assertEqual(pending_features['temporal_offset_minutes'], 0.0)
+        self.assertEqual(pending_features['absolute_temporal_offset_minutes'], 0.0)
+
+        for offset, expected in (
+            (timedelta(minutes=-25), -25.0),
+            (timedelta(0), 0.0),
+            (timedelta(minutes=18), 18.0),
+        ):
+            activity.ejecutada_en = scheduled + offset
+            features = feature_values(activity)
+            self.assertEqual(features['temporal_offset_minutes'], expected)
+            self.assertEqual(features['absolute_temporal_offset_minutes'], abs(expected))
+            self.assertNotIn('delay_minutes', features)
+
+    def test_recording_early_execution_saves_negative_offset(self):
+        scheduled = timezone.now() + timedelta(minutes=45)
+        activity = self.create_activity(scheduled)
+
+        result = record_execution(activity, self.user)
+
+        self.assertEqual(result.estado, ActividadAlimentacion.Estado.REALIZADA)
+        snapshot = result.snapshots.get()
+        self.assertLess(snapshot.valores['temporal_offset_minutes'], -44)
+
+    def test_active_legacy_model_does_not_score_new_feature_schema(self):
+        legacy_model = ModeloAnomalia.objects.create(
+            version='legacy-schema-active',
+            version_esquema=ModeloAnomalia.VERSION_ESQUEMA_LEGACY,
+            parametros={'n_estimators': 100},
+            preprocesamiento={'features': ['delay_minutes']},
+            umbral=0.0,
+            metodo_calibracion='legacy',
+            entrenado_en=timezone.now(),
+            artefacto_uri='models/legacy.pkl',
+            artefacto_sha256='a' * 64,
+            conjunto_entrenamiento_uri='snapshot_ids:legacy',
+            conjunto_entrenamiento_sha256='b' * 64,
+            cantidad_entrenamiento=100,
+            cantidad_actividades_entrenamiento=100,
+            cantidad_patrones_entrenamiento_distintos=10,
+            conjunto_calibracion_uri='snapshot_ids:legacy-calibration',
+            cantidad_calibracion=30,
+            conjunto_prueba_uri='snapshot_ids:legacy-test',
+            cantidad_prueba=30,
+            estado_ciclo=ModeloAnomalia.Estado.ACTIVO,
+            activo=True,
+        )
+        activity = self.create_activity(timezone.now() - timedelta(minutes=2))
+        snapshot = SnapshotCaracteristicas.objects.create(
+            actividad=activity,
+            numero_snapshot=1,
+            version_esquema=ModeloAnomalia.VERSION_ESQUEMA,
+            valores={'temporal_offset_minutes': 2.0},
+        )
+
+        self.assertIsNone(score_snapshot(snapshot))
+        self.assertFalse(PuntuacionAnomalia.objects.filter(
+            snapshot=snapshot,
+            modelo=legacy_model,
+        ).exists())
+
+    def test_active_signed_offset_v2_model_does_not_score_v4_snapshot(self):
+        previous_model = ModeloAnomalia.objects.create(
+            version='signed-offset-v2-active',
+            version_esquema=ModeloAnomalia.VERSION_ESQUEMA_SIGNED_OFFSET,
+            entrenado_en=timezone.now(),
+            artefacto_uri='models/signed-offset-v2.pkl',
+            artefacto_sha256='d' * 64,
+            estado_ciclo=ModeloAnomalia.Estado.ACTIVO,
+            activo=True,
+        )
+        activity = self.create_activity(timezone.now() - timedelta(minutes=2))
+        snapshot = SnapshotCaracteristicas.objects.create(
+            actividad=activity,
+            numero_snapshot=1,
+            version_esquema=ModeloAnomalia.VERSION_ESQUEMA,
+            valores={'temporal_offset_minutes': 2.0},
+        )
+
+        self.assertIsNone(score_snapshot(snapshot))
+        self.assertFalse(PuntuacionAnomalia.objects.filter(
+            snapshot=snapshot,
+            modelo=previous_model,
+        ).exists())
+
+    def test_synthetic_data_covers_signed_timing_scenarios_with_v3_features(self):
+        records = generate_synthetic_records()
+        self.assertEqual(len(records), 360)
+        self.assertTrue(all(set(record['features']) == set(FEATURE_NAMES) for record in records))
+        self.assertEqual(
+            synthetic_partition_counts(len(records)),
+            {'training': 240, 'calibration': 60, 'test': 60},
+        )
+        self.assertEqual(len({record['synthetic_activity_id'] for record in records}), 360)
+        self.assertEqual(len({record['synthetic_profile_id'] for record in records}), 10)
+        self.assertTrue(all(record['label'] == 0 for record in records[:300]))
+        self.assertEqual(sum(record['label'] for record in records[300:]), 8)
+
+        scenario_counts = {}
+        for record in records:
+            scenario_counts[record['scenario']] = scenario_counts.get(record['scenario'], 0) + 1
+            features = record['features']
+            offset = features['temporal_offset_minutes']
+            self.assertEqual(features['absolute_temporal_offset_minutes'], abs(offset))
+            self.assertGreaterEqual(features['scheduled_hour'], 7)
+            self.assertLessEqual(features['scheduled_hour'], 20)
+            self.assertGreaterEqual(features['planned_quantity'], 0.14)
+            self.assertLessEqual(features['planned_quantity'], 0.55)
+
+        self.assertEqual(scenario_counts['excessive_early'], 4)
+        self.assertEqual(scenario_counts['excessive_delay'], 4)
+        for record in records[300:]:
+            if record['scenario'] == 'excessive_early':
+                self.assertLessEqual(record['signed_deviation_minutes'], -90)
+            elif record['scenario'] == 'excessive_delay':
+                self.assertGreaterEqual(record['signed_deviation_minutes'], 90)
+            else:
+                self.assertLessEqual(abs(record['signed_deviation_minutes']), 45)
 
     def test_dashboard_categories_are_mutually_exclusive(self):
         pending = self.create_activity(timezone.now() + timedelta(hours=1))
@@ -242,10 +379,41 @@ class FeedingWorkflowTests(TestCase):
             conjunto_entrenamiento_uri=f'snapshot_ids:{snapshot.id}',
             conjunto_entrenamiento_sha256='b' * 64,
             cantidad_entrenamiento=1,
+            conjunto_prueba_uri=f'snapshot_ids:{snapshot.id}',
         )
 
         with self.assertRaisesMessage(ValidationError, 'no puede incluir snapshots'):
             evaluate_anomaly_model(model, [snapshot])
+
+    def test_model_evaluation_requires_a_reserved_test_set(self):
+        training_activity = self.create_activity(timezone.now() - timedelta(minutes=4))
+        test_activity = self.create_activity(timezone.now() - timedelta(minutes=2))
+        training_snapshot = SnapshotCaracteristicas.objects.create(
+            actividad=training_activity,
+            numero_snapshot=1,
+            version_esquema=ModeloAnomalia.VERSION_ESQUEMA,
+            valores={'feature': 1.0},
+        )
+        test_snapshot = SnapshotCaracteristicas.objects.create(
+            actividad=test_activity,
+            numero_snapshot=1,
+            version_esquema=ModeloAnomalia.VERSION_ESQUEMA,
+            valores={'feature': 2.0},
+        )
+        model = ModeloAnomalia.objects.create(
+            version='test-without-reserved-set',
+            parametros={'n_estimators': 100},
+            preprocesamiento={'features': ['feature']},
+            entrenado_en=timezone.now(),
+            artefacto_uri='models/test.pkl',
+            artefacto_sha256='e' * 64,
+            conjunto_entrenamiento_uri=f'snapshot_ids:{training_snapshot.id}',
+            conjunto_entrenamiento_sha256='f' * 64,
+            cantidad_entrenamiento=1,
+        )
+
+        with self.assertRaisesMessage(ValidationError, 'conjunto de prueba reservado'):
+            evaluate_anomaly_model(model, [test_snapshot])
 
     def test_model_evaluation_reports_metrics_with_one_class_label(self):
         training_activity = self.create_activity(timezone.now() - timedelta(minutes=4))
@@ -264,6 +432,7 @@ class FeedingWorkflowTests(TestCase):
         )
         model = ModeloAnomalia.objects.create(
             version='test-2',
+            version_esquema=ModeloAnomalia.VERSION_ESQUEMA,
             parametros={'n_estimators': 100},
             preprocesamiento={'features': ['feature']},
             entrenado_en=timezone.now(),
@@ -272,6 +441,7 @@ class FeedingWorkflowTests(TestCase):
             conjunto_entrenamiento_uri=f'snapshot_ids:{training_snapshot.id}',
             conjunto_entrenamiento_sha256='d' * 64,
             cantidad_entrenamiento=1,
+            conjunto_prueba_uri=f'snapshot_ids:{test_snapshot.id}',
         )
         score = PuntuacionAnomalia.objects.create(
             snapshot=test_snapshot,
@@ -313,7 +483,7 @@ class FeedingWorkflowTests(TestCase):
 
         with TemporaryDirectory() as media_root:
             with override_settings(MEDIA_ROOT=media_root):
-                model = train_anomaly_model('test-training')
+                model = train_anomaly_model('test-training', experimental=True)
 
         self.assertEqual(model.cantidad_entrenamiento, 2)
         self.assertEqual(
@@ -321,6 +491,276 @@ class FeedingWorkflowTests(TestCase):
             {str(snapshot.id) for snapshot in snapshots},
         )
         self.assertEqual(len(model.conjunto_entrenamiento_sha256), 64)
+        self.assertEqual(model.estado_operativo, 'insuficiente')
+        self.assertFalse(model.activo)
+        self.assertIsNone(model.umbral)
+        with self.assertRaisesMessage(ValidationError, 'Solo puede activarse'):
+            activate_anomaly_model(model, self.admin)
+
+    def create_ml_cohort(self):
+        snapshots = []
+        for offset in range(6):
+            activity = self.create_activity(
+                timezone.now() - timedelta(minutes=10 - offset)
+            )
+            snapshots.append(SnapshotCaracteristicas.objects.create(
+                actividad=activity,
+                numero_snapshot=1,
+                version_esquema=ModeloAnomalia.VERSION_ESQUEMA,
+                valores={'feature': float(offset)},
+            ))
+            if offset == 0:
+                snapshots.append(SnapshotCaracteristicas.objects.create(
+                    actividad=activity,
+                    numero_snapshot=2,
+                    version_esquema=ModeloAnomalia.VERSION_ESQUEMA,
+                    valores={'feature': 0.5},
+                ))
+        return snapshots
+
+    @override_settings(
+        CANTRA_ML_MIN_TRAINING_ACTIVITIES=2,
+        CANTRA_ML_MIN_DISTINCT_TRAINING_PATTERNS=2,
+        CANTRA_ML_MIN_CALIBRATION_ACTIVITIES=2,
+        CANTRA_ML_MIN_TEST_ACTIVITIES=2,
+        CANTRA_ML_TARGET_FALSE_ALERT_RATE=0.25,
+    )
+    def test_candidate_splits_latest_snapshot_per_activity_into_disjoint_sets(self):
+        snapshots = self.create_ml_cohort()
+
+        with TemporaryDirectory() as media_root:
+            with override_settings(MEDIA_ROOT=media_root):
+                model = train_anomaly_model('test-partitions')
+
+        training_ids = set(
+            model.conjunto_entrenamiento_uri.removeprefix('snapshot_ids:').split(',')
+        )
+        calibration_ids = set(
+            model.conjunto_calibracion_uri.removeprefix('snapshot_ids:').split(',')
+        )
+        test_ids = set(model.conjunto_prueba_uri.removeprefix('snapshot_ids:').split(','))
+        self.assertEqual(model.cantidad_entrenamiento, 2)
+        self.assertEqual(model.cantidad_calibracion, 2)
+        self.assertEqual(model.cantidad_prueba, 2)
+        self.assertEqual(len(training_ids), 2)
+        self.assertEqual(len(calibration_ids), 2)
+        self.assertEqual(len(test_ids), 2)
+        self.assertFalse(training_ids & calibration_ids)
+        self.assertFalse(training_ids & test_ids)
+        self.assertFalse(calibration_ids & test_ids)
+        training_activities = set(
+            SnapshotCaracteristicas.objects.filter(pk__in=training_ids)
+            .values_list('actividad_id', flat=True)
+        )
+        calibration_activities = set(
+            SnapshotCaracteristicas.objects.filter(pk__in=calibration_ids)
+            .values_list('actividad_id', flat=True)
+        )
+        test_activities = set(
+            SnapshotCaracteristicas.objects.filter(pk__in=test_ids)
+            .values_list('actividad_id', flat=True)
+        )
+        self.assertFalse(training_activities & calibration_activities)
+        self.assertFalse(training_activities & test_activities)
+        self.assertFalse(calibration_activities & test_activities)
+        self.assertIn(str(snapshots[1].id), training_ids)
+        self.assertNotIn(str(snapshots[0].id), training_ids)
+        self.assertEqual(model.metodo_calibracion, 'calibration_lower_tail_quantile')
+        self.assertIsNotNone(model.umbral)
+        self.assertEqual(model.estado_operativo, ModeloAnomalia.Estado.CANDIDATO)
+        self.assertFalse(model.activo)
+
+    @override_settings(
+        CANTRA_ML_MIN_TRAINING_ACTIVITIES=2,
+        CANTRA_ML_MIN_DISTINCT_TRAINING_PATTERNS=2,
+        CANTRA_ML_MIN_CALIBRATION_ACTIVITIES=2,
+        CANTRA_ML_MIN_TEST_ACTIVITIES=2,
+        CANTRA_ML_MIN_EVALUATION_LABELS=2,
+        CANTRA_ML_TARGET_FALSE_ALERT_RATE=0.25,
+        ALLOWED_HOSTS=['testserver'],
+    )
+    def test_reviewed_candidate_can_be_evaluated_and_activated_without_rewriting_history(self):
+        legacy_model = ModeloAnomalia.objects.create(
+            version='1.0.0',
+            parametros={'n_estimators': 100},
+            preprocesamiento={'features': ['feature']},
+            entrenado_en=timezone.now(),
+            artefacto_uri='models/legacy.pkl',
+            artefacto_sha256='a' * 64,
+            conjunto_entrenamiento_uri='snapshot_ids:legacy',
+            conjunto_entrenamiento_sha256='b' * 64,
+            cantidad_entrenamiento=2,
+            activo=True,
+        )
+        snapshots = self.create_ml_cohort()
+        historical_score = PuntuacionAnomalia.objects.create(
+            snapshot=snapshots[0],
+            modelo=legacy_model,
+            puntuacion=0.125,
+        )
+        legacy_threshold = legacy_model.umbral
+        legacy_digest = legacy_model.artefacto_sha256
+
+        with TemporaryDirectory() as media_root:
+            with override_settings(MEDIA_ROOT=media_root):
+                candidate = train_anomaly_model('test-2.0.0')
+                test_ids = candidate.conjunto_prueba_uri.removeprefix('snapshot_ids:').split(',')
+                test_snapshots = list(SnapshotCaracteristicas.objects.filter(pk__in=test_ids))
+                test_scores = [
+                    PuntuacionAnomalia.objects.get(modelo=candidate, snapshot=snapshot)
+                    for snapshot in test_snapshots
+                ]
+                client = APIClient()
+                staff_group, _ = Group.objects.get_or_create(name='Personal')
+                self.user.groups.add(staff_group)
+                client.force_authenticate(user=self.user)
+                review_response = client.post(
+                    f'/api/anomalias/{test_scores[0].id}/revision/',
+                    {
+                        'decision': RevisionAnomalia.Decision.CONFIRMADA,
+                        'comentario': 'No autorizado.',
+                    },
+                    format='json',
+                )
+                self.assertEqual(review_response.status_code, 403)
+                review_anomaly(
+                    test_scores[0],
+                    RevisionAnomalia.Decision.CONFIRMADA,
+                    'Señal revisada por administración.',
+                    self.admin,
+                )
+                review_anomaly(
+                    test_scores[1],
+                    RevisionAnomalia.Decision.DESCARTADA,
+                    'Comportamiento esperado.',
+                    self.admin,
+                )
+                evaluation = evaluate_anomaly_model(candidate, test_snapshots)
+                self.assertTrue(evaluation.metricas_confiables)
+
+                client.force_authenticate(user=self.user)
+                self.assertEqual(
+                    client.post(f'/api/modelos/{candidate.id}/activar/').status_code,
+                    403,
+                )
+
+                admin_group, _ = Group.objects.get_or_create(name='Administrador')
+                self.admin.groups.add(admin_group)
+                client.force_authenticate(user=self.admin)
+                response = client.post(f'/api/modelos/{candidate.id}/activar/')
+
+        self.assertEqual(response.status_code, 200)
+        candidate.refresh_from_db()
+        legacy_model.refresh_from_db()
+        historical_score.refresh_from_db()
+        self.assertEqual(candidate.estado_operativo, ModeloAnomalia.Estado.ACTIVO)
+        self.assertEqual(candidate.activado_por, self.admin)
+        self.assertEqual(legacy_model.estado_ciclo, ModeloAnomalia.Estado.INACTIVO)
+        self.assertEqual(legacy_model.umbral, legacy_threshold)
+        self.assertEqual(legacy_model.artefacto_sha256, legacy_digest)
+        self.assertEqual(historical_score.puntuacion, 0.125)
+        self.assertEqual(historical_score.modelo, legacy_model)
+        self.assertEqual(RevisionAnomalia.objects.filter(
+            puntuacion__modelo=candidate,
+            revisada_por=self.admin,
+        ).count(), 2)
+
+    @override_settings(
+        CANTRA_ML_MIN_TRAINING_ACTIVITIES=2,
+        CANTRA_ML_MIN_DISTINCT_TRAINING_PATTERNS=2,
+        CANTRA_ML_MIN_CALIBRATION_ACTIVITIES=2,
+        CANTRA_ML_MIN_TEST_ACTIVITIES=2,
+        CANTRA_ML_TARGET_FALSE_ALERT_RATE=0.25,
+    )
+    def test_repeated_training_patterns_are_not_sufficient_even_across_activities(self):
+        for offset, value in enumerate([1.0, 1.0, 2.0, 3.0, 4.0, 5.0]):
+            activity = self.create_activity(
+                timezone.now() - timedelta(minutes=10 - offset)
+            )
+            SnapshotCaracteristicas.objects.create(
+                actividad=activity,
+                numero_snapshot=1,
+                version_esquema=ModeloAnomalia.VERSION_ESQUEMA,
+                valores={'feature': value},
+            )
+
+        with self.assertRaisesMessage(ValidationError, 'Diversidad insuficiente'):
+            train_anomaly_model('duplicate-patterns')
+
+        with TemporaryDirectory() as media_root:
+            with override_settings(MEDIA_ROOT=media_root):
+                experimental = train_anomaly_model(
+                    'experimental-duplicate-patterns',
+                    experimental=True,
+                )
+        self.assertEqual(experimental.cantidad_actividades_entrenamiento, 2)
+        self.assertEqual(experimental.cantidad_patrones_entrenamiento_distintos, 1)
+        self.assertEqual(experimental.estado_operativo, 'insuficiente')
+        self.assertIsNotNone(experimental.umbral)
+        with self.assertRaisesMessage(ValidationError, 'Solo puede activarse'):
+            activate_anomaly_model(experimental, self.admin)
+
+    def test_threshold_comparison_is_strict_and_operational_delay_is_independent(self):
+        model = ModeloAnomalia.objects.create(
+            version='threshold-equality',
+            parametros={'n_estimators': 100},
+            preprocesamiento={'features': ['feature']},
+            entrenado_en=timezone.now(),
+            artefacto_uri='models/threshold.pkl',
+            artefacto_sha256='c' * 64,
+            umbral=0.0,
+        )
+        activity = self.create_activity(timezone.now() - timedelta(minutes=2))
+        snapshot = SnapshotCaracteristicas.objects.create(
+            actividad=activity,
+            numero_snapshot=1,
+            version_esquema=ModeloAnomalia.VERSION_ESQUEMA,
+            valores={'feature': 0.0},
+        )
+        score = PuntuacionAnomalia.objects.create(
+            snapshot=snapshot,
+            modelo=model,
+            puntuacion=0.0,
+        )
+        self.assertEqual(score.clasificacion, 'habitual')
+
+        with override_settings(CANTRA_OPERATIONAL_DELAY_MINUTES=60):
+            light_delay = self.create_activity(timezone.now() - timedelta(minutes=20))
+            light_delay.estado = ActividadAlimentacion.Estado.REALIZADA_CON_RETRASO
+            light_delay.ejecutada_en = light_delay.programada_para + timedelta(minutes=20)
+            light_delay.responsable = self.user
+            light_delay.motivo_retraso = 'Demora menor'
+            light_delay.save()
+
+            threshold_delay = self.create_activity(timezone.now() - timedelta(minutes=120))
+            threshold_delay.estado = ActividadAlimentacion.Estado.REALIZADA_CON_RETRASO
+            threshold_delay.ejecutada_en = threshold_delay.programada_para + timedelta(minutes=60)
+            threshold_delay.responsable = self.user
+            threshold_delay.motivo_retraso = 'Demora en el umbral operativo'
+            threshold_delay.save()
+
+            severe_pending = self.create_activity(timezone.now() - timedelta(minutes=61))
+
+            self.assertFalse(light_delay.alerta_operativa_retraso)
+            self.assertTrue(threshold_delay.alerta_operativa_retraso)
+            self.assertTrue(severe_pending.alerta_operativa_retraso)
+
+    @override_settings(CANTRA_ML_MIN_TRAINING_ACTIVITIES=100)
+    def test_insufficient_training_requires_explicit_experimental_flag(self):
+        for offset in range(2):
+            activity = self.create_activity(timezone.now() - timedelta(minutes=5 - offset))
+            SnapshotCaracteristicas.objects.create(
+                actividad=activity,
+                numero_snapshot=1,
+                version_esquema=ModeloAnomalia.VERSION_ESQUEMA,
+                valores={'feature': float(offset)},
+            )
+
+        with self.assertRaisesMessage(ValidationError, 'Entrenamiento insuficiente'):
+            train_anomaly_model('insufficient-without-experimental')
+        self.assertFalse(ModeloAnomalia.objects.filter(
+            version='insufficient-without-experimental',
+        ).exists())
 
     @override_settings(ALLOWED_HOSTS=['testserver'])
     def test_excel_report_is_restricted_to_administrators(self):

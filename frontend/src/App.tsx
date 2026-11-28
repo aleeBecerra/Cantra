@@ -50,6 +50,9 @@ type Activity = {
   ejecutada_en: string | null
   estado: string
   categoria_panel: 'pendiente' | 'realizada' | 'retrasada'
+  alerta_operativa_retraso: boolean
+  minutos_retraso_operativo: number
+  limite_retraso_operativo_minutos: number
   responsable: number | null
   responsable_nombre: string | null
   observaciones: string | null
@@ -68,6 +71,8 @@ type Dashboard = {
   fecha: string
   caninos_total: number
   anomalias_pendientes: number | null
+  alertas_operativas: number
+  limite_retraso_operativo_minutos: number
   conteos: Record<'pendiente' | 'realizada' | 'retrasada', number> & { programadas: number }
   actividades: Activity[]
 }
@@ -115,19 +120,55 @@ type Anomaly = {
   actividad_programada: string
   actividad_estado: string
   puntuacion: number
+  umbral: number | null
   clasificacion: string
+  modelo_version: string
   revision: null | { decision: string; comentario: string }
 }
 
-type ModelVersion = { id: number; version: string; activo: boolean }
-type EvaluationSnapshot = { id: number; actividad_id: number; canino: string; decision: string }
+type ModelVersion = {
+  id: number
+  version: string
+  activo: boolean
+  estado: 'insuficiente' | 'candidato' | 'activo' | 'inactivo'
+  umbral: number | null
+  metodo_calibracion: string | null
+  tasa_objetivo_alertas: number | null
+  actividades_entrenamiento_distintas: number
+  cantidad_patrones_entrenamiento_distintos: number | null
+  cantidad_calibracion: number | null
+  cantidad_prueba: number | null
+  evaluacion_confiable: boolean
+}
+type ModelConfiguration = {
+  minimo_actividades_entrenamiento: number
+  minimo_patrones_entrenamiento_distintos: number
+  minimo_actividades_calibracion: number
+  minimo_actividades_prueba: number
+  minimo_etiquetas_evaluacion: number
+  tasa_objetivo_alertas: number
+  limite_retraso_operativo_minutos: number
+}
+type EvaluationSnapshot = {
+  id: number
+  score_id: number
+  actividad_id: number
+  canino: string
+  decision: string | null
+  puntuacion: number
+  clasificacion: string
+}
 type EvaluationResult = {
   id: number
   precision: number | null
   recall: number | null
   f1: number | null
+  balanced_accuracy: number | null
+  roc_auc: number | null
   cantidad_registros: number
   cantidad_etiquetados: number
+  metricas_confiables: boolean
+  motivo_confiabilidad: string
 }
 type ApiOptions = RequestInit & { body?: BodyInit | null }
 
@@ -224,6 +265,7 @@ function App() {
   const [history, setHistory] = useState<Activity[]>([])
   const [anomalies, setAnomalies] = useState<Anomaly[]>([])
   const [models, setModels] = useState<ModelVersion[]>([])
+  const [modelConfiguration, setModelConfiguration] = useState<ModelConfiguration | null>(null)
   const [users, setUsers] = useState<User[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -295,12 +337,15 @@ function App() {
         setUsers(list(await api<User[] | { results: User[] }>('/usuarios/')))
       }
       if (page === 'anomalias' && admin) {
-        const [alerts, versions] = await Promise.all([
+        const [alerts, versions, configuration] = await Promise.all([
           api<Anomaly[] | { results: Anomaly[] }>('/anomalias/?pendientes=true'),
           api<ModelVersion[] | { results: ModelVersion[] }>('/modelos/'),
+          api<ModelConfiguration>('/modelos/configuracion/'),
+          loadDashboard(),
         ])
         setAnomalies(list(alerts))
         setModels(list(versions))
+        setModelConfiguration(configuration)
       }
       setError('')
     } catch (reason) {
@@ -582,6 +627,8 @@ function App() {
             <AnomaliesPage
               anomalies={anomalies}
               models={models}
+              configuration={modelConfiguration}
+              operationalAlerts={dashboard?.actividades.filter((activity) => activity.alerta_operativa_retraso) ?? []}
               onReview={(id, decision, comentario) => perform(
                 () => api(`/anomalias/${id}/revision/`, {
                   method: 'POST',
@@ -589,12 +636,16 @@ function App() {
                 }).then(() => undefined),
                 'Revisión guardada.',
               )}
-              onTrain={(version) => perform(
+              onTrain={(version, experimental) => perform(
                 () => api('/modelos/', {
                   method: 'POST',
-                  body: JSON.stringify({ version }),
+                  body: JSON.stringify({ version, experimental }),
                 }).then(() => undefined),
-                'Nueva versión de Isolation Forest entrenada.',
+                'Modelo candidato creado; todavía no está activo.',
+              )}
+              onActivate={(modelId) => perform(
+                () => api(`/modelos/${modelId}/activar/`, { method: 'POST' }).then(() => undefined),
+                'Modelo validado y activado.',
               )}
               onEvaluate={(modelId, snapshotIds) => api<EvaluationResult>(`/modelos/${modelId}/evaluaciones/`, {
                   method: 'POST',
@@ -649,7 +700,8 @@ function TodayPage({ dashboard, admin, onOpenCalendar, onExecute }: {
         <Metric label="Pendientes" count={dashboard.conteos.pendiente} tone="amber" icon="clock" unit="comidas" />
         <Metric label="Realizadas" count={dashboard.conteos.realizada} tone="green" icon="check" unit="comidas" />
         <Metric label="Con retraso" count={dashboard.conteos.retrasada} tone="rose" icon="alert" unit="comidas" />
-        {admin && dashboard.anomalias_pendientes !== null && <Metric label="Alertas por revisar" count={dashboard.anomalias_pendientes} tone="violet" icon="alert" unit="alertas" />}
+        <Metric label="Alertas operativas" count={dashboard.alertas_operativas} tone="amber" icon="clock" unit="comidas" />
+        {admin && dashboard.anomalias_pendientes !== null && <Metric label="Alertas IA por revisar" count={dashboard.anomalias_pendientes} tone="violet" icon="alert" unit="alertas" />}
       </section>
       <div className="dashboard-columns">
         <section className="content-card next-meals">
@@ -661,7 +713,8 @@ function TodayPage({ dashboard, admin, onOpenCalendar, onExecute }: {
           <div className="progress-track"><span style={{ width: `${completionRate}%` }} /></div>
           <div className="progress-caption"><span>{completed} realizadas</span><span>{dashboard.conteos.programadas} programadas</span></div>
           <div className="progress-breakdown"><span><i className="dot pending-dot" />Pendientes <b>{dashboard.conteos.pendiente}</b></span><span><i className="dot done-dot" />A tiempo <b>{dashboard.conteos.realizada}</b></span><span><i className="dot late-dot" />Con retraso <b>{dashboard.conteos.retrasada}</b></span></div>
-          {admin && dashboard.anomalias_pendientes !== null && dashboard.anomalias_pendientes > 0 && <div className="dashboard-alert"><Icon name="alert" size={16} /><span><strong>{dashboard.anomalias_pendientes} posibles anomalías</strong><small>Requieren revisión del administrador.</small></span></div>}
+          {dashboard.alertas_operativas > 0 && <div className="dashboard-alert operational-alert"><Icon name="clock" size={16} /><span><strong>{dashboard.alertas_operativas} alertas operativas</strong><small>Comidas con retraso igual o superior a {dashboard.limite_retraso_operativo_minutos} minutos.</small></span></div>}
+          {admin && dashboard.anomalias_pendientes !== null && dashboard.anomalias_pendientes > 0 && <div className="dashboard-alert"><Icon name="alert" size={16} /><span><strong>{dashboard.anomalias_pendientes} posibles anomalías de IA</strong><small>Requieren revisión del administrador.</small></span></div>}
         </section>
       </div>
       <div className="section-heading agenda-heading"><div><h2>Detalle de hoy</h2><p>{activities.length} comidas en la agenda</p></div><span className="date-chip">{dashboard.fecha}</span></div>
@@ -674,7 +727,7 @@ function TodayPage({ dashboard, admin, onOpenCalendar, onExecute }: {
                 timeZone: 'America/Lima',
               }).format(new Date(activity.programada_para))}</div>
               <div className="activity-main">
-                <div className="activity-title-row"><h3>{activity.canino_nombre}</h3><span className={`status ${activity.categoria_panel}`}>{activity.categoria_panel === 'realizada' ? 'Realizada' : activity.categoria_panel === 'retrasada' ? 'Retrasada' : 'Pendiente'}</span></div>
+                <div className="activity-title-row"><h3>{activity.canino_nombre}</h3><span className={`status ${activity.categoria_panel}`}>{activity.categoria_panel === 'realizada' ? 'Realizada' : activity.categoria_panel === 'retrasada' ? 'Retrasada' : 'Pendiente'}</span>{activity.alerta_operativa_retraso && <span className="status operational">Retraso operativo · {Math.floor(activity.minutos_retraso_operativo)} min</span>}</div>
                 <p>{activity.responsable_nombre ? `Responsable: ${activity.responsable_nombre}` : 'Aún sin responsable'}</p>
                 {activity.motivo_retraso && <small className="delay-note">Motivo: {activity.motivo_retraso}</small>}
               </div>
@@ -802,8 +855,8 @@ function CalendarPage({ canines, onExecute }: {
           <div className="calendar-day-events">{dayActivities.length ? dayActivities.map((activity) => <article className={`calendar-event ${activity.categoria_panel}`} key={activity.id}>
             <div className="calendar-event-time">{new Intl.DateTimeFormat('es-PE', { timeStyle: 'short', timeZone: 'America/Lima' }).format(new Date(activity.programada_para))}</div>
             <div className="activity-title-row"><Icon name="paw" size={15} /><strong>{activity.canino_nombre}</strong></div>
-            <span className={`status ${activity.categoria_panel}`}>{activity.categoria_panel === 'realizada' ? 'Realizada' : activity.categoria_panel === 'retrasada' ? 'Con retraso' : 'Pendiente'}</span>
-            <details className="calendar-event-details"><summary>Detalles</summary><p>{activity.responsable_nombre ? `Responsable: ${activity.responsable_nombre}` : 'Sin responsable registrado'}</p>{activity.observaciones && <p>Observaciones: {activity.observaciones}</p>}{activity.motivo_retraso && <p>Motivo del retraso: {activity.motivo_retraso}</p>}</details>
+            <div className="calendar-statuses"><span className={`status ${activity.categoria_panel}`}>{activity.categoria_panel === 'realizada' ? 'Realizada' : activity.categoria_panel === 'retrasada' ? 'Con retraso' : 'Pendiente'}</span>{activity.alerta_operativa_retraso && <span className="status operational">Alerta operativa</span>}</div>
+            <details className="calendar-event-details"><summary>Detalles</summary><p>{activity.responsable_nombre ? `Responsable: ${activity.responsable_nombre}` : 'Sin responsable registrado'}</p>{activity.alerta_operativa_retraso && <p>Retraso: {Math.floor(activity.minutos_retraso_operativo)} min (límite operativo: {activity.limite_retraso_operativo_minutos} min).</p>}{activity.observaciones && <p>Observaciones: {activity.observaciones}</p>}{activity.motivo_retraso && <p>Motivo del retraso: {activity.motivo_retraso}</p>}</details>
             {activity.estado === 'pendiente' && <div className="calendar-register">
               {open === activity.id ? <form onSubmit={async (event) => {
                 event.preventDefault()
@@ -1376,7 +1429,7 @@ function ActivityTable({ activities, admin, error, responsibles, onCorrect }: {
 }) {
   const [editing, setEditing] = useState<Activity | null>(null)
   return <div className="table-card"><table><thead><tr><th>Canino</th><th>Programada</th><th>Ejecutada</th><th>Estado</th><th>Responsable</th><th>Observaciones</th>{admin && <th />}</tr></thead><tbody>
-    {activities.map((activity) => <tr key={activity.id}><td><strong>{activity.canino_nombre}</strong></td><td>{dateLabel(activity.programada_para)}</td><td>{activity.ejecutada_en ? dateLabel(activity.ejecutada_en) : '—'}</td><td><span className={`status ${activity.categoria_panel}`}>{activity.categoria_panel}</span></td><td>{activity.responsable_nombre ?? '—'}</td><td>{activity.observaciones || activity.motivo_retraso || '—'}</td>{admin && <td><button className="table-action" onClick={() => setEditing(activity)}>Corregir</button></td>}</tr>)}
+    {activities.map((activity) => <tr key={activity.id}><td><strong>{activity.canino_nombre}</strong></td><td>{dateLabel(activity.programada_para)}</td><td>{activity.ejecutada_en ? dateLabel(activity.ejecutada_en) : '—'}</td><td><span className={`status ${activity.categoria_panel}`}>{activity.categoria_panel}</span>{activity.alerta_operativa_retraso && <span className="status operational history-operational">Alerta operativa</span>}</td><td>{activity.responsable_nombre ?? '—'}</td><td>{activity.observaciones || activity.motivo_retraso || '—'}</td>{admin && <td><button className="table-action" onClick={() => setEditing(activity)}>Corregir</button></td>}</tr>)}
     {activities.length === 0 && <tr><td colSpan={admin ? 7 : 6} className="empty-cell">No se encontraron actividades para esta fecha.</td></tr>}
   </tbody></table>
     {editing && <div className="modal-backdrop"><form className="modal-card wide-modal" onSubmit={async (event) => {
@@ -1441,11 +1494,14 @@ function UsersPage({ users, onCreate, onActiveChange, currentUserId }: {
   </>
 }
 
-function AnomaliesPage({ anomalies, models, onReview, onTrain, onEvaluate }: {
+function AnomaliesPage({ anomalies, models, configuration, operationalAlerts, onReview, onTrain, onActivate, onEvaluate }: {
   anomalies: Anomaly[]
   models: ModelVersion[]
-  onReview: (id: number, decision: string, comment: string) => void
-  onTrain: (version: string) => Promise<boolean>
+  configuration: ModelConfiguration | null
+  operationalAlerts: Activity[]
+  onReview: (id: number, decision: string, comment: string) => Promise<boolean>
+  onTrain: (version: string, experimental: boolean) => Promise<boolean>
+  onActivate: (modelId: number) => Promise<boolean>
   onEvaluate: (modelId: number, snapshotIds: number[]) => Promise<EvaluationResult>
 }) {
   const [modelId, setModelId] = useState('')
@@ -1453,29 +1509,50 @@ function AnomaliesPage({ anomalies, models, onReview, onTrain, onEvaluate }: {
   const [selected, setSelected] = useState<number[]>([])
   const [evaluationError, setEvaluationError] = useState('')
   const [evaluationResult, setEvaluationResult] = useState<EvaluationResult | null>(null)
+  const [snapshotRefresh, setSnapshotRefresh] = useState(0)
 
   useEffect(() => {
     if (!modelId) return
     let active = true
     api<{ snapshots: EvaluationSnapshot[] }>(`/modelos/${modelId}/evaluaciones/`)
       .then((result) => {
-        if (active) setSnapshots(result.snapshots)
+        if (active) {
+          setSnapshots(result.snapshots)
+          setSelected(result.snapshots.filter((snapshot) => snapshot.decision !== null).map((snapshot) => snapshot.id))
+        }
       })
       .catch((reason: unknown) => {
         if (active) setEvaluationError(reason instanceof Error ? reason.message : 'Error al cargar snapshots')
       })
     return () => { active = false }
-  }, [modelId])
+  }, [modelId, snapshotRefresh])
+
+  const selectedModel = models.find((model) => String(model.id) === modelId)
 
   return <>
-    <PageTitle eyebrow="SUPERVISIÓN ASISTIDA" title="Posibles anomalías" description="Isolation Forest señala registros atípicos; la decisión final corresponde al administrador." />
+    <PageTitle eyebrow="SUPERVISIÓN ASISTIDA" title="Alertas y modelos" description="Las alertas operativas y las posibles anomalías de IA se muestran por separado." />
+    <section className="content-card model-status-section">
+      <div className="section-heading"><div><h2>Versiones del modelo</h2><p>Un candidato no se activa hasta contar con entrenamiento, calibración y evaluación suficientes.</p></div></div>
+      {models.length ? <div className="model-version-list">{models.map((model) => <article className="model-version-card" key={model.id}>
+        <div className="model-version-heading"><div><strong>Isolation Forest {model.version}</strong><small>{model.actividades_entrenamiento_distintas} actividades · {model.cantidad_patrones_entrenamiento_distintos ?? '—'} patrones distintos · {model.cantidad_calibracion ?? '—'} calibración · {model.cantidad_prueba ?? '—'} prueba</small></div><span className={`status model-${model.estado}`}>{model.estado === 'insuficiente' ? 'Insuficiente' : model.estado === 'candidato' ? 'Candidato' : model.estado === 'activo' ? 'Activo' : 'Inactivo'}</span></div>
+        <p className="muted small">{model.metodo_calibracion ? `Calibración: percentil inferior (${((model.tasa_objetivo_alertas ?? 0) * 100).toFixed(1)}% objetivo)` : 'Sin calibración independiente'} · Umbral: {model.umbral === null ? 'No disponible' : model.umbral.toFixed(5)}</p>
+        {model.estado === 'insuficiente' && <p className="model-warning">Se requieren {configuration?.minimo_actividades_entrenamiento ?? '—'} actividades independientes y {configuration?.minimo_patrones_entrenamiento_distintos ?? '—'} patrones de entrenamiento distintos, además de conjuntos separados de calibración y prueba. Este modelo no puede activarse.</p>}
+        {model.estado === 'candidato' && <div className="model-activation-row"><span className={model.evaluacion_confiable ? 'model-ready' : 'model-warning'}>{model.evaluacion_confiable ? 'Evaluación con muestra suficiente' : 'Falta una evaluación con suficientes revisiones y ambas clases'}</span><button className="button primary" disabled={!model.evaluacion_confiable} onClick={() => void onActivate(model.id)}>Activar versión</button></div>}
+      </article>)}</div> : <p className="muted small">Aún no hay versiones registradas.</p>}
+    </section>
     <form className="train-bar" onSubmit={async (event) => {
       event.preventDefault()
       const form = event.currentTarget
       const data = new FormData(form)
       const version = String(data.get('version') ?? '').trim()
-      if (version && await onTrain(version)) form.reset()
-    }}><div><strong>Entrenar nueva versión</strong><small>Usa snapshots de actividades registrados.</small></div><input name="version" placeholder="Ej. 1.0.1" required /><button className="button secondary" type="submit">Entrenar Isolation Forest</button></form>
+      const experimental = data.get('experimental') === 'on'
+      if (version && await onTrain(version, experimental)) form.reset()
+    }}><div><strong>Crear modelo candidato</strong><small>Entrenamiento temporal; la activación es un paso separado.</small></div><input name="version" placeholder="Ej. 1.1.0" required /><label className="experimental-toggle"><input type="checkbox" name="experimental" /> Permitir prueba experimental aunque falten datos</label><button className="button secondary" type="submit">Crear candidato</button></form>
+    <p className="model-method-note">Mínimos configurados: {configuration?.minimo_actividades_entrenamiento ?? '—'} actividades independientes, {configuration?.minimo_patrones_entrenamiento_distintos ?? '—'} patrones de entrenamiento distintos, {configuration?.minimo_actividades_calibracion ?? '—'} actividades de calibración y {configuration?.minimo_actividades_prueba ?? '—'} de prueba. Tasa objetivo de calibración: {configuration ? `${(configuration.tasa_objetivo_alertas * 100).toFixed(1)}%` : '—'}; no equivale a una tasa de falsos positivos validada. Para métricas concluyentes se requieren {configuration?.minimo_etiquetas_evaluacion ?? '—'} revisiones y ambas clases.</p>
+    <section className="content-card operational-alert-section">
+      <div className="section-heading"><div><h2>Alertas operativas</h2><p>Regla independiente de Isolation Forest: retraso igual o superior a {configuration?.limite_retraso_operativo_minutos ?? '—'} minutos.</p></div><span className="status operational">{operationalAlerts.length} hoy</span></div>
+      {operationalAlerts.length ? <div className="operational-alert-list">{operationalAlerts.map((activity) => <article className="operational-alert-row" key={activity.id}><Icon name="clock" size={17} /><div><strong>{activity.canino_nombre}</strong><small>Actividad #{activity.id} · {dateLabel(activity.ejecutada_en ?? activity.programada_para)}</small></div><span>{Math.floor(activity.minutos_retraso_operativo)} / {activity.limite_retraso_operativo_minutos} min</span></article>)}</div> : <p className="muted small">No hay comidas que superen el límite operativo hoy.</p>}
+    </section>
     <section className="content-card evaluation-card">
       <div><strong>Evaluar modelo</strong><p className="muted small">Solo se usan snapshots revisados por un administrador.</p></div>
       <div className="evaluation-controls">
@@ -1487,9 +1564,9 @@ function AnomaliesPage({ anomalies, models, onReview, onTrain, onEvaluate }: {
           setEvaluationError('')
         }}>
           <option value="">Selecciona versión de modelo</option>
-          {models.map((model) => <option value={model.id} key={model.id}>{model.version}{model.activo ? ' · activa' : ''}</option>)}
+          {models.map((model) => <option value={model.id} key={model.id}>{model.version} · {model.estado}</option>)}
         </select>
-        <button className="button primary" disabled={!selected.length} onClick={async () => {
+        <button className="button primary" disabled={!selected.length || selectedModel?.estado === 'insuficiente'} onClick={async () => {
           setEvaluationError('')
           try {
             setEvaluationResult(await onEvaluate(Number(modelId), selected))
@@ -1498,20 +1575,21 @@ function AnomaliesPage({ anomalies, models, onReview, onTrain, onEvaluate }: {
           }
         }}>Evaluar {selected.length} seleccionados</button>
       </div>
+      {selectedModel?.estado === 'insuficiente' && <p className="muted small">Esta versión no tiene datos suficientes ni una partición de prueba validable; no se puede evaluar o activar.</p>}
       {evaluationError && <p className="alert error">{evaluationError}</p>}
-      {evaluationResult && <div className="evaluation-result"><strong>Evaluación #{evaluationResult.id}</strong><span>Precisión: {evaluationResult.precision?.toFixed(3) ?? 'No disponible'}</span><span>Recall: {evaluationResult.recall?.toFixed(3) ?? 'No disponible'}</span><span>F1: {evaluationResult.f1?.toFixed(3) ?? 'No disponible'}</span><small>{evaluationResult.cantidad_etiquetados} etiquetas de {evaluationResult.cantidad_registros} registros</small></div>}
+      {evaluationResult && <div className={`evaluation-result ${evaluationResult.metricas_confiables ? '' : 'evaluation-provisional'}`}><strong>Evaluación #{evaluationResult.id} · {evaluationResult.metricas_confiables ? 'Muestra suficiente' : 'Métricas no concluyentes'}</strong><span>Precisión: {evaluationResult.precision?.toFixed(3) ?? 'No disponible'}</span><span>Recall: {evaluationResult.recall?.toFixed(3) ?? 'No disponible'}</span><span>F1: {evaluationResult.f1?.toFixed(3) ?? 'No disponible'}</span><span>Exactitud balanceada: {evaluationResult.balanced_accuracy?.toFixed(3) ?? 'No disponible'}</span><span>ROC AUC: {evaluationResult.roc_auc?.toFixed(3) ?? 'No disponible'}</span><small>{evaluationResult.cantidad_etiquetados} etiquetas de {evaluationResult.cantidad_registros} registros · {evaluationResult.motivo_confiabilidad}</small></div>}
       {modelId && snapshots.length === 0 && <p className="muted small">No hay snapshots revisados disponibles para esta versión.</p>}
-      {snapshots.length > 0 && <div className="snapshot-options">{snapshots.map((snapshot) => <label key={snapshot.id}><input type="checkbox" checked={selected.includes(snapshot.id)} onChange={(event) => setSelected(event.target.checked ? [...selected, snapshot.id] : selected.filter((id) => id !== snapshot.id))} />#{snapshot.id} · {snapshot.canino} · {snapshot.decision}</label>)}</div>}
+      {snapshots.length > 0 && <div className="candidate-snapshot-list">{snapshots.map((snapshot) => <article className="candidate-snapshot-row" key={snapshot.id}><label><input type="checkbox" checked={selected.includes(snapshot.id)} onChange={(event) => setSelected(event.target.checked ? [...selected, snapshot.id] : selected.filter((id) => id !== snapshot.id))} />#{snapshot.id} · Actividad #{snapshot.actividad_id} · {snapshot.canino}</label><span className={`status ${snapshot.clasificacion === 'posible_anomalia' ? 'retrasada' : 'neutral'}`}>{snapshot.clasificacion === 'posible_anomalia' ? 'Posible anomalía' : 'Habitual'}</span><small>Puntuación {snapshot.puntuacion.toFixed(4)} · {snapshot.decision ? `Revisión: ${snapshot.decision}` : 'Sin revisión'}</small>{selectedModel?.estado === 'candidato' && !snapshot.decision && <div className="card-actions"><button className="button secondary" onClick={async () => { if (await onReview(snapshot.score_id, 'confirmada', 'Etiqueta humana para evaluación del candidato.')) setSnapshotRefresh((value) => value + 1) }}>Marcar anomalía</button><button className="button text-button" onClick={async () => { if (await onReview(snapshot.score_id, 'descartada', 'Etiqueta humana para evaluación del candidato.')) setSnapshotRefresh((value) => value + 1) }}>Marcar habitual</button></div>}</article>)}</div>}
     </section>
-    <div className="anomaly-list">{anomalies.map((item) => <article className="content-card anomaly-card" key={item.id}><div className="anomaly-mark">!</div><div className="anomaly-content"><div className="activity-title-row"><h3>{item.canino_nombre}</h3><span className="status retrasada">Posible anomalía</span></div><p>Actividad #{item.actividad_id} · {dateLabel(item.actividad_programada)} · estado: {item.actividad_estado}</p><p className="muted small">Puntuación: {item.puntuacion.toFixed(4)} · No constituye un diagnóstico ni confirma un error.</p><div className="card-actions"><button className="button secondary" onClick={() => {
+    <section className="anomaly-section"><div className="section-heading"><div><h2>Posibles anomalías de IA</h2><p>Isolation Forest señala registros atípicos; la decisión final corresponde al administrador.</p></div></div><div className="anomaly-list">{anomalies.map((item) => <article className="content-card anomaly-card" key={item.id}><div className="anomaly-mark">!</div><div className="anomaly-content"><div className="activity-title-row"><h3>{item.canino_nombre}</h3><span className="status retrasada">Posible anomalía · IA</span></div><p>Actividad #{item.actividad_id} · {dateLabel(item.actividad_programada)} · estado: {item.actividad_estado} · modelo {item.modelo_version}</p><p className="muted small">Puntuación: {item.puntuacion.toFixed(4)} · umbral: {item.umbral?.toFixed(4) ?? 'sin calibrar'} · No constituye un diagnóstico ni confirma un error.</p><div className="card-actions"><button className="button secondary" onClick={() => {
       const comentario = window.prompt('Comentario de revisión:')
-      if (comentario?.trim()) onReview(item.id, 'confirmada', comentario.trim())
+      if (comentario?.trim()) void onReview(item.id, 'confirmada', comentario.trim())
     }}>Confirmar anomalía</button><button className="button text-button" onClick={() => {
       const comentario = window.prompt('Comentario de revisión:')
-      if (comentario?.trim()) onReview(item.id, 'descartada', comentario.trim())
+      if (comentario?.trim()) void onReview(item.id, 'descartada', comentario.trim())
     }}>Descartar</button></div></div></article>)}
       {anomalies.length === 0 && <EmptyState title="No hay alertas pendientes" text="Las posibles anomalías aparecerán aquí para su revisión." />}
-    </div>
+    </div></section>
   </>
 }
 

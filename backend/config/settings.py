@@ -30,6 +30,53 @@ ALLOWED_HOSTS = [
     if host.strip()
 ]
 
+def _positive_int_setting(name, default):
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError as exc:
+        raise ImproperlyConfigured(f'{name} must be a positive integer.') from exc
+    if value < 1:
+        raise ImproperlyConfigured(f'{name} must be a positive integer.')
+    return value
+
+
+CANTRA_ML_MIN_TRAINING_ACTIVITIES = _positive_int_setting(
+    'CANTRA_ML_MIN_TRAINING_ACTIVITIES',
+    100,
+)
+CANTRA_ML_MIN_DISTINCT_TRAINING_PATTERNS = _positive_int_setting(
+    'CANTRA_ML_MIN_DISTINCT_TRAINING_PATTERNS',
+    10,
+)
+CANTRA_ML_MIN_CALIBRATION_ACTIVITIES = _positive_int_setting(
+    'CANTRA_ML_MIN_CALIBRATION_ACTIVITIES',
+    30,
+)
+CANTRA_ML_MIN_TEST_ACTIVITIES = _positive_int_setting(
+    'CANTRA_ML_MIN_TEST_ACTIVITIES',
+    30,
+)
+CANTRA_ML_MIN_EVALUATION_LABELS = _positive_int_setting(
+    'CANTRA_ML_MIN_EVALUATION_LABELS',
+    30,
+)
+try:
+    CANTRA_ML_TARGET_FALSE_ALERT_RATE = float(
+        os.getenv('CANTRA_ML_TARGET_FALSE_ALERT_RATE', '0.05')
+    )
+except ValueError as exc:
+    raise ImproperlyConfigured(
+        'CANTRA_ML_TARGET_FALSE_ALERT_RATE must be greater than 0 and at most 0.5.'
+    ) from exc
+if not 0 < CANTRA_ML_TARGET_FALSE_ALERT_RATE <= 0.5:
+    raise ImproperlyConfigured(
+        'CANTRA_ML_TARGET_FALSE_ALERT_RATE must be greater than 0 and at most 0.5.'
+    )
+CANTRA_OPERATIONAL_DELAY_MINUTES = _positive_int_setting(
+    'CANTRA_OPERATIONAL_DELAY_MINUTES',
+    60,
+)
+
 
 # Application definition
 

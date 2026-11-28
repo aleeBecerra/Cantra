@@ -104,6 +104,52 @@ Para ejecutar manualmente o reintentar una fecha:
 
 Repetir el comando para una fecha no duplica actividades. Si el servidor usa otra zona horaria, configura el desencadenador según la hora local equivalente a Lima.
 
+## Isolation Forest y alertas
+
+Cantra conserva Isolation Forest como señal de apoyo para la revisión administrativa. Las comidas que superen el límite operativo de retraso se muestran como **alertas operativas** separadas; no se convierten automáticamente en anomalías de IA. El límite inicial es de 60 minutos y puede configurarse con `CANTRA_OPERATIONAL_DELAY_MINUTES`.
+
+Los valores iniciales del archivo `backend\.env.example` establecen:
+
+- 100 actividades independientes para el entrenamiento.
+- Al menos 10 patrones distintos entre esas actividades de entrenamiento, para que una colección de registros repetidos no parezca suficiente solo por su tamaño.
+- 30 actividades para calibración y 30 para una prueba temporal reservada.
+- Un mínimo de 30 revisiones humanas, incluyendo ejemplos confirmados y descartados, para presentar métricas como confiables.
+- `CANTRA_ML_TARGET_FALSE_ALERT_RATE=0.05`: percentil inferior objetivo usado para derivar el umbral desde el conjunto de calibración. Es un objetivo de alertas, no una garantía de que la tasa real de falsos positivos sea 5%.
+
+Los conteos, la diversidad mínima y el límite de retraso son configurables por variables de entorno; los mínimos deben ser enteros positivos y la tasa objetivo debe estar entre 0 y 0.5. Los snapshots repetidos de una misma comida no aumentan el número de actividades independientes: se usa solo el snapshot más reciente de cada actividad. Los datos se separan cronológicamente por actividad en entrenamiento, calibración y prueba.
+
+Un administrador puede consultar el estado y la configuración del modelo en **Anomalías**. Los entrenamientos se guardan como candidatos inactivos; con datos insuficientes pueden generarse solo de forma experimental y no se pueden activar. Para evaluar un candidato, el administrador revisa las muestras de prueba reservadas; solo una evaluación con suficientes etiquetas y ambas clases habilita la activación. La activación es explícita y conserva las versiones y puntuaciones previas. Una versión antigua sin conjuntos separados o calibración aparece como insuficiente para uso operativo, pero sus registros históricos se conservan.
+
+No se deben interpretar métricas como confiables cuando la muestra no cumple los mínimos. La calidad real de detección depende de datos representativos y revisiones humanas suficientes; los valores iniciales no sustituyen esa validación.
+
+### Artefacto experimental sintético
+
+El repositorio también incluye un modelo experimental entrenado con datos generados localmente. Entrénalo de nuevo solo si necesitas reproducir o reemplazar explícitamente ese artefacto:
+
+```powershell
+.\.venv\Scripts\python.exe backend\manage.py train_synthetic_isolation_forest
+```
+
+La ejecución usa 360 actividades sintéticas independientes de diez perfiles simulados, divididas cronológicamente en 240 para entrenamiento, 60 para calibración y 60 para prueba. Compara las características v2 y v4 con los mismos conjuntos; las etiquetas se usan solo en la evaluación de prueba. No crea ni consulta registros en PostgreSQL. El artefacto v4, manifiesto, dataset generado y resultados quedan bajo `backend\cantra\model_artifacts\synthetic\signed_offset_v4\`. Para cargar y probar el artefacto guardado en un proceso nuevo:
+
+```powershell
+.\.venv\Scripts\python.exe backend\manage.py predict_synthetic_isolation_forest
+```
+
+Django verifica y carga este artefacto al iniciar cuando los archivos están presentes. Esta carga solo lo deja disponible en memoria para pruebas; no lo registra como versión de producción, no lo activa y no puntúa actividades reales ni aparece en las pantallas operativas. Las predicciones de prueba usan las etiquetas sintéticas únicamente para calcular métricas. Las versiones y artefactos anteriores bajo `backend\cantra\model_artifacts\synthetic\` se conservan; la propuesta nueva se guarda separadamente en `signed_offset_v4`.
+
+El esquema `cantra-v4` conserva `temporal_offset_minutes` con signo y agrega `absolute_temporal_offset_minutes`. El signo sigue distinguiendo anticipación, puntualidad y retraso; la magnitud permite al bosque encontrar desviaciones grandes en ambas direcciones sin duplicar la información direccional en más columnas. Estas características se derivan de las marcas de tiempo existentes, no requieren columnas ni migraciones. Los snapshots y modelos `cantra-v1`, `cantra-v2` y `cantra-v3` permanecen intactos; un modelo de una versión anterior no puntúa snapshots v4. Las desviaciones temporales no se convierten en alertas operativas ni confirman automáticamente anomalías. El entrenamiento candidato nuevo selecciona únicamente snapshots v4.
+
+El dataset v4 simula diez perfiles con horarios recurrentes y cantidades estables, desviaciones normales simétricas de hasta 45 minutos y casos de prueba de anticipaciones y retrasos extremos. Se separa cronológicamente en entrenamiento, calibración y prueba; las etiquetas solo se usan para evaluar la partición de prueba. Sus métricas no son evidencia de rendimiento real ni habilitan la activación del modelo. No se requiere una migración de base de datos para cambiar el contenido JSON de los nuevos snapshots.
+
+Si actualizas una instalación existente, aplica las nuevas columnas aditivas antes de volver a iniciar el backend:
+
+```powershell
+.\.venv\Scripts\python.exe backend\manage.py migrate
+```
+
+Estas migraciones agregan metadatos de calibración, evaluación y diversidad; no borran ni reescriben actividades, snapshots, puntuaciones, revisiones o versiones previas. En una instalación nueva ya quedan aplicadas por el paso `migrate` de la configuración inicial.
+
 ## Estancias y horarios diarios
 
 Cada estancia guarda fechas inclusivas, un horario general que se aplica a todos los días y excepciones por fecha. Una excepción reemplaza el horario general de ese día; una lista de horas vacía significa que no hay comidas programadas. Las estancias de un mismo canino no pueden solaparse.
