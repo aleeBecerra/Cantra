@@ -32,6 +32,7 @@ from .services import (
     correct_activity,
     activate_anomaly_model,
     create_plan,
+    deactivate_canine,
     deactivate_plan,
     generate_activities,
     evaluate_anomaly_model,
@@ -182,12 +183,60 @@ class FeedingWorkflowTests(TestCase):
             [{'dia_semana_iso': (target + timedelta(days=1)).isoweekday(), 'hora_local': time(8, 0)}],
             self.admin,
         )
+        future_activity = self.generate_for_canine(target + timedelta(days=1))[0]
 
         deactivate_plan(plan, self.admin)
 
         plan.refresh_from_db()
+        future_activity.refresh_from_db()
         self.assertFalse(plan.activo)
+        self.assertEqual(future_activity.estado, ActividadAlimentacion.Estado.CANCELADA)
+        self.assertEqual(future_activity.cancelada_por, self.admin)
+        self.assertEqual(future_activity.cambios_auditados.count(), 1)
         self.assertEqual(self.generate_for_canine(target + timedelta(days=1)), [])
+
+    def test_deactivating_a_canine_cancels_future_stay_activities(self):
+        target = timezone.localdate() + timedelta(days=1)
+        self.create_stay(target, target, general=[time(8, 0)])
+        future_activity = self.generate_for_canine(target)[0]
+
+        deactivate_canine(self.canine, self.admin)
+
+        future_activity.refresh_from_db()
+        self.canine.refresh_from_db()
+        self.assertFalse(self.canine.activo)
+        self.assertEqual(future_activity.estado, ActividadAlimentacion.Estado.CANCELADA)
+        self.assertEqual(future_activity.cancelada_por, self.admin)
+        self.assertEqual(future_activity.cambios_auditados.count(), 1)
+        self.assertEqual(self.generate_for_canine(target), [])
+
+    @override_settings(ALLOWED_HOSTS=['testserver'])
+    def test_activity_list_hides_existing_pending_activity_for_inactive_plan(self):
+        target = timezone.localdate() + timedelta(days=1)
+        self.create_stay(target, target, general=[time(8, 0)])
+        future_activity = self.generate_for_canine(target)[0]
+        plan = PlanAlimentacion.objects.get(canino=self.canine)
+        plan.activo = False
+        plan.save(update_fields=['activo'])
+        staff_group, _ = Group.objects.get_or_create(name='Personal')
+        self.user.groups.add(staff_group)
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+
+        response = client.get(
+            f'/api/actividades/?fecha={target.isoformat()}&canino={self.canine.id}'
+        )
+        history_response = client.get(
+            f'/api/actividades/?fecha={target.isoformat()}&canino={self.canine.id}'
+            '&incluir_inactivos=true'
+        )
+
+        future_activity.refresh_from_db()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, [])
+        self.assertEqual(history_response.status_code, 200)
+        self.assertEqual(len(history_response.data), 1)
+        self.assertEqual(future_activity.estado, ActividadAlimentacion.Estado.PENDIENTE)
 
     def test_late_execution_requires_reason_and_keeps_timestamp(self):
         scheduled = timezone.now() - timedelta(minutes=5)
@@ -1190,3 +1239,50 @@ class ScoringFailureIsolationTests(TransactionTestCase):
         result.refresh_from_db()
         self.assertEqual(result.estado, ActividadAlimentacion.Estado.REALIZADA_CON_RETRASO)
         self.assertEqual(result.snapshots.count(), 1)
+
+
+@override_settings(ALLOWED_HOSTS=['testserver'])
+class SyntheticAnomalyDemoTests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_superuser(
+            username=f'demo-admin-{uuid4().hex}',
+            email='demo-admin@example.test',
+            password='safe-test-password',
+        )
+        self.staff = User.objects.create_user(
+            username=f'demo-staff-{uuid4().hex}',
+            password='safe-test-password',
+        )
+
+    def test_demo_endpoint_returns_test_predictions_without_changing_operational_records(self):
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        before_counts = (
+            ModeloAnomalia.objects.count(),
+            SnapshotCaracteristicas.objects.count(),
+            PuntuacionAnomalia.objects.count(),
+            ActividadAlimentacion.objects.count(),
+        )
+
+        response = client.get('/api/anomalias/demo/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data['demo_only'])
+        self.assertEqual(response.data['test_records'], 60)
+        self.assertEqual(response.data['predicted_anomalies'], 9)
+        self.assertFalse(response.data['metrics']['real_world_reliable'])
+        self.assertEqual(len(response.data['activities']), 60)
+        self.assertEqual(before_counts, (
+            ModeloAnomalia.objects.count(),
+            SnapshotCaracteristicas.objects.count(),
+            PuntuacionAnomalia.objects.count(),
+            ActividadAlimentacion.objects.count(),
+        ))
+
+    def test_demo_endpoint_is_restricted_to_administrators(self):
+        client = APIClient()
+        client.force_authenticate(user=self.staff)
+
+        response = client.get('/api/anomalias/demo/')
+
+        self.assertEqual(response.status_code, 403)

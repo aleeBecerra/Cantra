@@ -136,7 +136,7 @@ La ejecución usa 360 actividades sintéticas independientes de diez perfiles si
 .\.venv\Scripts\python.exe backend\manage.py predict_synthetic_isolation_forest
 ```
 
-Django verifica y carga este artefacto al iniciar cuando los archivos están presentes. Esta carga solo lo deja disponible en memoria para pruebas; no lo registra como versión de producción, no lo activa y no puntúa actividades reales ni aparece en las pantallas operativas. Las predicciones de prueba usan las etiquetas sintéticas únicamente para calcular métricas. Las versiones y artefactos anteriores bajo `backend\cantra\model_artifacts\synthetic\` se conservan; la propuesta nueva se guarda separadamente en `signed_offset_v4`.
+Django verifica y carga este artefacto al iniciar cuando los archivos están presentes. En **Anomalías** se muestra en una sección de demostración separada que vuelve a puntuar el conjunto de prueba sintético; no lo registra como versión de producción, no lo activa, no puntúa actividades reales y no crea ni modifica registros en PostgreSQL. Las métricas se refieren exclusivamente al conjunto sintético y no son evidencia de rendimiento real. Las versiones y artefactos anteriores bajo `backend\cantra\model_artifacts\synthetic\` se conservan; la propuesta nueva se guarda separadamente en `signed_offset_v4`.
 
 El esquema `cantra-v4` conserva `temporal_offset_minutes` con signo y agrega `absolute_temporal_offset_minutes`. El signo sigue distinguiendo anticipación, puntualidad y retraso; la magnitud permite al bosque encontrar desviaciones grandes en ambas direcciones sin duplicar la información direccional en más columnas. Estas características se derivan de las marcas de tiempo existentes, no requieren columnas ni migraciones. Los snapshots y modelos `cantra-v1`, `cantra-v2` y `cantra-v3` permanecen intactos; un modelo de una versión anterior no puntúa snapshots v4. Las desviaciones temporales no se convierten en alertas operativas ni confirman automáticamente anomalías. El entrenamiento candidato nuevo selecciona únicamente snapshots v4.
 
@@ -159,6 +159,8 @@ Cada estancia guarda fechas inclusivas, un horario general que se aplica a todos
 - Para versionar el horario futuro de una estancia, usa `PUT /api/estancias/<id>/` y envía el rango original junto con el nuevo horario general y las excepciones. El cambio entra en vigor desde la siguiente fecha local (o desde el ingreso si la estancia aún no empieza); las fechas del período registrado no se editan.
 
 Las versiones anteriores del horario se conservan. Al reconfigurar, solo se cancelan —sin borrarse— actividades pendientes futuras desde la fecha de vigencia; la cancelación queda auditada y la nueva agenda se genera idempotentemente. Las actividades realizadas y sus datos históricos no se modifican. Los caninos sin estancias siguen usando sus planes semanales existentes.
+
+Al dar de baja un plan o un canino, las actividades pendientes futuras ya generadas se cancelan con auditoría y dejan de aparecer en la agenda. La consulta de historial incluye las actividades anteriores y las comidas realizadas no se modifican.
 
 En la interfaz, el alta de caninos guía por ficha, cuidados y confirmación; `POST /api/caninos/` acepta opcionalmente `restricciones_nuevas` para guardar alergias/restricciones junto con el canino en una sola transacción. La creación del primer plan incluye su estancia y calendario; los planes existentes permiten registrar otras estancias o versionar sus horarios. La agenda muestra vistas de día y semana y consulta intervalos de hasta siete días.
 

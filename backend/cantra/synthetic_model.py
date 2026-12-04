@@ -197,3 +197,43 @@ def initialize_synthetic_model():
     SYNTHETIC_ESTIMATOR = estimator
     SYNTHETIC_MANIFEST = manifest
     return True
+
+
+def predict_synthetic_test_set():
+    estimator, manifest, dataset = load_synthetic_bundle()
+    try:
+        evaluation = json.loads(EVALUATION_PATH.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise ValidationError('No se pudo recuperar la evaluación sintética guardada.') from exc
+
+    partition_counts = dataset.get('partition_counts', {})
+    training_count = partition_counts.get('training')
+    calibration_count = partition_counts.get('calibration')
+    test_count = partition_counts.get('test')
+    if not all(type(count) is int and count > 0 for count in (
+        training_count,
+        calibration_count,
+        test_count,
+    )):
+        raise ValidationError('Las particiones del dataset sintético no son válidas.')
+
+    records = dataset.get('records', [])
+    test_start = training_count + calibration_count
+    testing = records[test_start:]
+    if len(testing) != test_count:
+        raise ValidationError('El conjunto de prueba sintético no coincide con sus particiones.')
+    features = np.asarray(
+        [[record['features'][name] for name in FEATURE_NAMES] for record in testing],
+        dtype=float,
+    )
+    scores = estimator.decision_function(features)
+    predictions = (scores < manifest['threshold']).astype(int).tolist()
+    if (
+        predictions != evaluation.get('test_predictions')
+        or predictions != dataset.get('saved_test_predictions')
+    ):
+        raise ValidationError(
+            'Las predicciones del artefacto sintético no coinciden con los resultados guardados.'
+        )
+
+    return manifest, evaluation, testing, scores, predictions

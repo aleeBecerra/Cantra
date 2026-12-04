@@ -11,7 +11,7 @@ from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from django.utils.decorators import method_decorator
 from openpyxl import Workbook
 from rest_framework import status, viewsets
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -67,13 +67,33 @@ from .services import (
     train_anomaly_model,
     user_has_role,
 )
+from .synthetic_model import predict_synthetic_test_set
 
 
 User = get_user_model()
 
 
+class SyntheticDemoUnavailable(APIException):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    default_detail = 'La demostración sintética de Isolation Forest no está disponible.'
+    default_code = 'synthetic_demo_unavailable'
+
+
 def _admin(user):
     return user.is_superuser or user_has_role(user, ADMIN_GROUP)
+
+
+def _exclude_inactive_pending_activities(activities):
+    inactive_schedule = (
+        Q(horario_plan__version_plan__plan__activo=False)
+        | Q(horario_plan__version_plan__plan__canino__activo=False)
+        | Q(version_plan_snapshot__plan__activo=False)
+        | Q(version_plan_snapshot__plan__canino__activo=False)
+        | Q(estancia__canino__activo=False)
+    )
+    return activities.exclude(
+        Q(estado=ActividadAlimentacion.Estado.PENDIENTE) & inactive_schedule
+    )
 
 
 def _raise_validation(exc):
@@ -497,6 +517,8 @@ class ActivityListView(APIView):
             )
         else:
             activities = ActividadAlimentacion.objects.all()
+        if request.query_params.get('incluir_inactivos') != 'true':
+            activities = _exclude_inactive_pending_activities(activities)
         if request.query_params.get('canino'):
             activities = activities.filter(
                 Q(horario_plan__version_plan__plan__canino_id=request.query_params['canino'])
@@ -555,15 +577,17 @@ class DashboardView(APIView):
         today = timezone.localdate()
         generate_activities(today)
         activities = list(
-            ActividadAlimentacion.objects.filter(
-                programada_para__date=today,
-            ).exclude(
-                estado=ActividadAlimentacion.Estado.CANCELADA,
-            ).select_related(
-                'responsable',
-                'horario_plan__version_plan__plan__canino',
-                'version_plan_snapshot__plan__canino',
-                'estancia__canino',
+            _exclude_inactive_pending_activities(
+                ActividadAlimentacion.objects.filter(
+                    programada_para__date=today,
+                ).exclude(
+                    estado=ActividadAlimentacion.Estado.CANCELADA,
+                ).select_related(
+                    'responsable',
+                    'horario_plan__version_plan__plan__canino',
+                    'version_plan_snapshot__plan__canino',
+                    'estancia__canino',
+                )
             )
         )
         categories = {'pendiente': [], 'realizada': [], 'retrasada': []}
@@ -683,6 +707,49 @@ class AnomalyListView(APIView):
                     revision__isnull=True,
                 )
         return Response(AnomalyScoreSerializer(scores, many=True).data)
+
+
+class SyntheticAnomalyDemoView(APIView):
+    permission_classes = [AdminOnly]
+
+    def get(self, request):
+        try:
+            manifest, evaluation, records, scores, predictions = predict_synthetic_test_set()
+        except (DjangoValidationError, OSError, ValueError, KeyError) as exc:
+            raise SyntheticDemoUnavailable(
+                f'No se pudo ejecutar la demostración sintética: {exc}'
+            ) from exc
+
+        return Response({
+            'demo_only': True,
+            'model_version': manifest['model_version'],
+            'feature_schema_version': manifest['feature_schema_version'],
+            'threshold': manifest['threshold'],
+            'training_records': manifest['partition_counts']['training'],
+            'calibration_records': manifest['partition_counts']['calibration'],
+            'test_records': len(records),
+            'predicted_anomalies': sum(predictions),
+            'metrics': {
+                'accuracy': evaluation['accuracy'],
+                'balanced_accuracy': evaluation['balanced_accuracy'],
+                'precision': evaluation['precision'],
+                'recall': evaluation['recall'],
+                'f1': evaluation['f1'],
+                'roc_auc': evaluation['roc_auc'],
+                'real_world_reliable': evaluation['reliable_for_real_world_cantra'],
+            },
+            'activities': [
+                {
+                    'id': record['synthetic_activity_id'],
+                    'date': record['scheduled_date'],
+                    'scenario': record['scenario'],
+                    'deviation_minutes': record['signed_deviation_minutes'],
+                    'score': float(scores[index]),
+                    'predicted_anomaly': bool(predictions[index]),
+                }
+                for index, record in enumerate(records)
+            ],
+        })
 
 
 class AnomalyReviewView(APIView):

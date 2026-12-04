@@ -56,9 +56,22 @@ def ensure_default_groups():
     Group.objects.get_or_create(name=STAFF_GROUP)
 
 
+@transaction.atomic
 def deactivate_canine(canino, actor):
+    canino = Canino.objects.select_for_update().get(pk=canino.pk)
+    deactivated_at = timezone.now()
+    _cancel_pending_activities(
+        ActividadAlimentacion.objects.select_for_update().filter(
+            Q(horario_plan__version_plan__plan__canino=canino)
+            | Q(version_plan_snapshot__plan__canino=canino)
+            | Q(estancia__canino=canino),
+            estado=ActividadAlimentacion.Estado.PENDIENTE,
+            programada_para__gt=deactivated_at,
+        ),
+        actor,
+    )
     canino.activo = False
-    canino.dado_de_baja_en = timezone.now()
+    canino.dado_de_baja_en = deactivated_at
     canino.dado_de_baja_por = actor
     canino.save(update_fields=['activo', 'dado_de_baja_en', 'dado_de_baja_por', 'actualizado_en'])
     return canino
@@ -137,6 +150,7 @@ def deactivate_plan(plan, actor):
     plan = PlanAlimentacion.objects.select_for_update().get(pk=plan.pk)
     if not plan.activo:
         raise ValidationError('El plan ya está desactivado.')
+    deactivated_at = timezone.now()
     today = timezone.localdate()
     current = (
         VersionPlan.objects.select_for_update()
@@ -146,9 +160,18 @@ def deactivate_plan(plan, actor):
     )
     if current:
         current.vigente_hasta = max(today + timedelta(days=1), current.vigente_desde + timedelta(days=1))
-        current.cerrada_en = timezone.now()
+        current.cerrada_en = deactivated_at
         current.cerrada_por = actor
         current.save()
+    _cancel_pending_activities(
+        ActividadAlimentacion.objects.select_for_update().filter(
+            Q(horario_plan__version_plan__plan=plan)
+            | Q(version_plan_snapshot__plan=plan),
+            estado=ActividadAlimentacion.Estado.PENDIENTE,
+            programada_para__gt=deactivated_at,
+        ),
+        actor,
+    )
     plan.activo = False
     plan.save(update_fields=['activo'])
     return plan

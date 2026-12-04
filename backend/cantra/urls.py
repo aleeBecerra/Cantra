@@ -27,6 +27,7 @@ from .views import (
     ResponsibleListView,
     RestriccionDeactivateView,
     RestriccionViewSet,
+    SyntheticAnomalyDemoView,
     UserManagementView,
 )
 
@@ -68,6 +69,7 @@ urlpatterns = [
     ),
     path('reportes/alimentacion.xlsx', ReportView.as_view(), name='feeding-report'),
     path('anomalias/', AnomalyListView.as_view(), name='anomalies'),
+    path('anomalias/demo/', SyntheticAnomalyDemoView.as_view(), name='synthetic-anomaly-demo'),
     path(
         'anomalias/<int:score_id>/revision/',
         AnomalyReviewView.as_view(),

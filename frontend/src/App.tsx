@@ -149,6 +149,33 @@ type ModelConfiguration = {
   tasa_objetivo_alertas: number
   limite_retraso_operativo_minutos: number
 }
+type SyntheticDemo = {
+  demo_only: true
+  model_version: string
+  feature_schema_version: string
+  threshold: number
+  training_records: number
+  calibration_records: number
+  test_records: number
+  predicted_anomalies: number
+  metrics: {
+    accuracy: number
+    balanced_accuracy: number
+    precision: number
+    recall: number
+    f1: number
+    roc_auc: number
+    real_world_reliable: boolean
+  }
+  activities: Array<{
+    id: string
+    date: string
+    scenario: string
+    deviation_minutes: number
+    score: number
+    predicted_anomaly: boolean
+  }>
+}
 type EvaluationSnapshot = {
   id: number
   score_id: number
@@ -266,6 +293,7 @@ function App() {
   const [anomalies, setAnomalies] = useState<Anomaly[]>([])
   const [models, setModels] = useState<ModelVersion[]>([])
   const [modelConfiguration, setModelConfiguration] = useState<ModelConfiguration | null>(null)
+  const [syntheticDemo, setSyntheticDemo] = useState<SyntheticDemo | null>(null)
   const [users, setUsers] = useState<User[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -321,6 +349,7 @@ function App() {
       }
       if (page === 'historial') {
         const query = new URLSearchParams({ fecha: selectedDate })
+        query.set('incluir_inactivos', 'true')
         Object.entries(historyFilters).forEach(([key, value]) => {
           if (value) query.set(key, value)
         })
@@ -337,15 +366,17 @@ function App() {
         setUsers(list(await api<User[] | { results: User[] }>('/usuarios/')))
       }
       if (page === 'anomalias' && admin) {
-        const [alerts, versions, configuration] = await Promise.all([
+        const [alerts, versions, configuration, demo] = await Promise.all([
           api<Anomaly[] | { results: Anomaly[] }>('/anomalias/?pendientes=true'),
           api<ModelVersion[] | { results: ModelVersion[] }>('/modelos/'),
           api<ModelConfiguration>('/modelos/configuracion/'),
-          loadDashboard(),
+          api<SyntheticDemo>('/anomalias/demo/'),
         ])
+        await loadDashboard()
         setAnomalies(list(alerts))
         setModels(list(versions))
         setModelConfiguration(configuration)
+        setSyntheticDemo(demo)
       }
       setError('')
     } catch (reason) {
@@ -628,6 +659,7 @@ function App() {
               anomalies={anomalies}
               models={models}
               configuration={modelConfiguration}
+              syntheticDemo={syntheticDemo}
               operationalAlerts={dashboard?.actividades.filter((activity) => activity.alerta_operativa_retraso) ?? []}
               onReview={(id, decision, comentario) => perform(
                 () => api(`/anomalias/${id}/revision/`, {
@@ -1494,10 +1526,11 @@ function UsersPage({ users, onCreate, onActiveChange, currentUserId }: {
   </>
 }
 
-function AnomaliesPage({ anomalies, models, configuration, operationalAlerts, onReview, onTrain, onActivate, onEvaluate }: {
+function AnomaliesPage({ anomalies, models, configuration, syntheticDemo, operationalAlerts, onReview, onTrain, onActivate, onEvaluate }: {
   anomalies: Anomaly[]
   models: ModelVersion[]
   configuration: ModelConfiguration | null
+  syntheticDemo: SyntheticDemo | null
   operationalAlerts: Activity[]
   onReview: (id: number, decision: string, comment: string) => Promise<boolean>
   onTrain: (version: string, experimental: boolean) => Promise<boolean>
@@ -1553,6 +1586,35 @@ function AnomaliesPage({ anomalies, models, configuration, operationalAlerts, on
       <div className="section-heading"><div><h2>Alertas operativas</h2><p>Regla independiente de Isolation Forest: retraso igual o superior a {configuration?.limite_retraso_operativo_minutos ?? '—'} minutos.</p></div><span className="status operational">{operationalAlerts.length} hoy</span></div>
       {operationalAlerts.length ? <div className="operational-alert-list">{operationalAlerts.map((activity) => <article className="operational-alert-row" key={activity.id}><Icon name="clock" size={17} /><div><strong>{activity.canino_nombre}</strong><small>Actividad #{activity.id} · {dateLabel(activity.ejecutada_en ?? activity.programada_para)}</small></div><span>{Math.floor(activity.minutos_retraso_operativo)} / {activity.limite_retraso_operativo_minutos} min</span></article>)}</div> : <p className="muted small">No hay comidas que superen el límite operativo hoy.</p>}
     </section>
+    {syntheticDemo && <section className="content-card synthetic-demo-card">
+      <div className="section-heading"><div><h2>Demostración de Isolation Forest</h2><p>Modelo {syntheticDemo.model_version} · esquema {syntheticDemo.feature_schema_version}</p></div><span className="status neutral">Datos sintéticos</span></div>
+      <p className="synthetic-demo-warning">Esta demostración usa comidas generadas artificialmente. No analiza ni modifica tus comidas reales; estas métricas no representan rendimiento en producción.</p>
+      <div className="synthetic-demo-metrics">
+        <div><small>Entrenamiento</small><strong>{syntheticDemo.training_records}</strong></div>
+        <div><small>Calibración</small><strong>{syntheticDemo.calibration_records}</strong></div>
+        <div><small>Prueba</small><strong>{syntheticDemo.test_records}</strong></div>
+        <div><small>Posibles anomalías</small><strong>{syntheticDemo.predicted_anomalies}</strong></div>
+        <div><small>Exactitud sintética</small><strong>{(syntheticDemo.metrics.accuracy * 100).toFixed(1)}%</strong></div>
+        <div><small>Recall sintético</small><strong>{(syntheticDemo.metrics.recall * 100).toFixed(1)}%</strong></div>
+      </div>
+      <div className="synthetic-demo-table-wrap"><table className="synthetic-demo-table"><thead><tr><th>Fecha simulada</th><th>Escenario</th><th>Desvío (min)</th><th>Puntuación</th><th>Resultado del modelo</th></tr></thead><tbody>
+        {syntheticDemo.activities.map((activity) => <tr key={activity.id}>
+          <td>{activity.date}</td>
+          <td>{({
+            punctual: 'Puntual',
+            slightly_early: 'Anticipación leve',
+            moderate_early: 'Anticipación moderada',
+            mild_delay: 'Retraso leve',
+            moderate_delay: 'Retraso moderado',
+            excessive_early: 'Anticipación extrema',
+            excessive_delay: 'Retraso extremo',
+          } as Record<string, string>)[activity.scenario] ?? activity.scenario}</td>
+          <td>{activity.deviation_minutes > 0 ? '+' : ''}{activity.deviation_minutes}</td>
+          <td>{activity.score.toFixed(4)}</td>
+          <td><span className={`status ${activity.predicted_anomaly ? 'retrasada' : 'neutral'}`}>{activity.predicted_anomaly ? 'Posible anomalía' : 'Habitual'}</span></td>
+        </tr>)}
+      </tbody></table></div>
+    </section>}
     <section className="content-card evaluation-card">
       <div><strong>Evaluar modelo</strong><p className="muted small">Solo se usan snapshots revisados por un administrador.</p></div>
       <div className="evaluation-controls">
