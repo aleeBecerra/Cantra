@@ -1559,6 +1559,25 @@ function AnomaliesPage({ anomalies, models, configuration, syntheticDemo, operat
   const [snapshotRefresh, setSnapshotRefresh] = useState(0)
 
   useEffect(() => {
+    const onlyModel = models.length === 1 ? models[0] : null
+    const onlyModelId = onlyModel ? String(onlyModel.id) : ''
+    const modelIsAvailable = models.some((model) => String(model.id) === modelId)
+    if (onlyModel && modelId !== onlyModelId) {
+      setModelId(onlyModelId)
+      setSnapshots([])
+      setSelected([])
+      setEvaluationResult(null)
+      setEvaluationError('')
+    } else if (modelId && !modelIsAvailable) {
+      setModelId('')
+      setSnapshots([])
+      setSelected([])
+      setEvaluationResult(null)
+      setEvaluationError('')
+    }
+  }, [models, modelId])
+
+  useEffect(() => {
     if (!modelId) {
       setSnapshots([])
       setSelected([])
@@ -1649,19 +1668,21 @@ function AnomaliesPage({ anomalies, models, configuration, syntheticDemo, operat
         </tr>)}
       </tbody></table></div>
     </section>}
-    <section className="content-card evaluation-card">
+    {models.length > 0 && <section className="content-card evaluation-card">
       <div><strong>Evaluar modelo operativo</strong><p className="muted small">Solo se usan snapshots revisados por un administrador; las métricas de demo se muestran por separado.</p></div>
       {models.length > 0 && <div className="evaluation-controls">
-        <select value={modelId} onChange={(event) => {
-          setModelId(event.target.value)
-          setSnapshots([])
-          setSelected([])
-          setEvaluationResult(null)
-          setEvaluationError('')
-        }}>
-          <option value="">Selecciona versión de modelo</option>
-          {models.map((model) => <option value={model.id} key={model.id}>{model.version} · {model.estado}</option>)}
-        </select>
+        {models.length > 1
+          ? <select value={modelId} onChange={(event) => {
+              setModelId(event.target.value)
+              setSnapshots([])
+              setSelected([])
+              setEvaluationResult(null)
+              setEvaluationError('')
+            }}>
+              <option value="">Selecciona versión de modelo</option>
+              {models.map((model) => <option value={model.id} key={model.id}>{model.version} · {model.estado}</option>)}
+            </select>
+          : <span className="muted small">Versión única: {models[0].version} · {models[0].estado}</span>}
         <button className="button primary" disabled={!selected.length || selectedModel?.estado === 'insuficiente'} onClick={async () => {
           setEvaluationError('')
           try {
@@ -1671,13 +1692,12 @@ function AnomaliesPage({ anomalies, models, configuration, syntheticDemo, operat
           }
         }}>Evaluar {selected.length} seleccionados</button>
       </div>}
-      {models.length === 0 && <p className="muted small">No hay modelos operativos para evaluar. Los resultados de la demostración aparecen por separado.</p>}
       {selectedModel?.estado === 'insuficiente' && <p className="muted small">Esta versión no tiene datos suficientes ni una partición de prueba validable; no se puede evaluar o activar.</p>}
       {evaluationError && <p className="alert error">{evaluationError}</p>}
       {evaluationResult && <div className={`evaluation-result ${evaluationResult.metricas_confiables ? '' : 'evaluation-provisional'}`}><strong>Evaluación #{evaluationResult.id} · {evaluationResult.metricas_confiables ? 'Muestra suficiente' : 'Métricas no concluyentes'}</strong><span>Precisión: {evaluationResult.precision?.toFixed(3) ?? 'No disponible'}</span><span>Recall: {evaluationResult.recall?.toFixed(3) ?? 'No disponible'}</span><span>F1: {evaluationResult.f1?.toFixed(3) ?? 'No disponible'}</span><span>Exactitud balanceada: {evaluationResult.balanced_accuracy?.toFixed(3) ?? 'No disponible'}</span><span>ROC AUC: {evaluationResult.roc_auc?.toFixed(3) ?? 'No disponible'}</span><small>{evaluationResult.cantidad_etiquetados} etiquetas de {evaluationResult.cantidad_registros} registros · {evaluationResult.motivo_confiabilidad}</small></div>}
       {modelId && snapshots.length === 0 && <p className="muted small">No hay snapshots revisados disponibles para esta versión.</p>}
       {snapshots.length > 0 && <div className="candidate-snapshot-list">{snapshots.map((snapshot) => <article className="candidate-snapshot-row" key={snapshot.id}><label><input type="checkbox" checked={selected.includes(snapshot.id)} onChange={(event) => setSelected(event.target.checked ? [...selected, snapshot.id] : selected.filter((id) => id !== snapshot.id))} />#{snapshot.id} · Actividad #{snapshot.actividad_id} · {snapshot.canino}</label><span className={`status ${snapshot.clasificacion === 'posible_anomalia' ? 'retrasada' : 'neutral'}`}>{snapshot.clasificacion === 'posible_anomalia' ? 'Posible anomalía' : 'Habitual'}</span><small>Puntuación {snapshot.puntuacion.toFixed(4)} · {snapshot.decision ? `Revisión: ${snapshot.decision}` : 'Sin revisión'}</small>{selectedModel?.estado === 'candidato' && !snapshot.decision && <div className="card-actions"><button className="button secondary" onClick={async () => { if (await onReview(snapshot.score_id, 'confirmada', 'Etiqueta humana para evaluación del candidato.')) setSnapshotRefresh((value) => value + 1) }}>Marcar anomalía</button><button className="button text-button" onClick={async () => { if (await onReview(snapshot.score_id, 'descartada', 'Etiqueta humana para evaluación del candidato.')) setSnapshotRefresh((value) => value + 1) }}>Marcar habitual</button></div>}</article>)}</div>}
-    </section>
+    </section>}
     {syntheticDemo && <section className="content-card synthetic-demo-card">
       <div className="section-heading"><div><h2>Resultado sobre comidas ingresadas</h2><p>Evaluación del modelo sintético sobre ejecuciones guardadas en esta demostración.</p></div><span className="status neutral">DEMO · Ficticio</span></div>
       {syntheticDemo.demo_mode
@@ -1707,15 +1727,14 @@ function AnomaliesPage({ anomalies, models, configuration, syntheticDemo, operat
             text={syntheticDemo.demo_mode ? 'Al registrar la ejecución de una comida, Cantra generará sus características y las puntuará con Isolation Forest.' : 'Las comidas registradas no se puntúan mientras el modo de demostración esté desactivado.'}
           />}
     </section>}
-    <section className="anomaly-section"><div className="section-heading"><div><h2>Alertas de modelos operativos</h2><p>Estas alertas provienen de versiones operativas guardadas y son distintas de los resultados sintéticos de demostración.</p></div></div><div className="anomaly-list">{anomalies.map((item) => <article className="content-card anomaly-card" key={item.id}><div className="anomaly-mark">!</div><div className="anomaly-content"><div className="activity-title-row"><h3>{item.canino_nombre}</h3><span className="status retrasada">Posible anomalía · IA</span></div><p>Actividad #{item.actividad_id} · {dateLabel(item.actividad_programada)} · estado: {item.actividad_estado} · modelo {item.modelo_version}</p><p className="muted small">Puntuación: {item.puntuacion.toFixed(4)} · umbral: {item.umbral?.toFixed(4) ?? 'sin calibrar'} · No constituye un diagnóstico ni confirma un error.</p><div className="card-actions"><button className="button secondary" onClick={() => {
+    {anomalies.length > 0 && <section className="anomaly-section"><div className="section-heading"><div><h2>Alertas de modelos operativos</h2><p>Estas alertas provienen de versiones operativas guardadas y son distintas de los resultados sintéticos de demostración.</p></div></div><div className="anomaly-list">{anomalies.map((item) => <article className="content-card anomaly-card" key={item.id}><div className="anomaly-mark">!</div><div className="anomaly-content"><div className="activity-title-row"><h3>{item.canino_nombre}</h3><span className="status retrasada">Posible anomalía · IA</span></div><p>Actividad #{item.actividad_id} · {dateLabel(item.actividad_programada)} · estado: {item.actividad_estado} · modelo {item.modelo_version}</p><p className="muted small">Puntuación: {item.puntuacion.toFixed(4)} · umbral: {item.umbral?.toFixed(4) ?? 'sin calibrar'} · No constituye un diagnóstico ni confirma un error.</p><div className="card-actions"><button className="button secondary" onClick={() => {
       const comentario = window.prompt('Comentario de revisión:')
       if (comentario?.trim()) void onReview(item.id, 'confirmada', comentario.trim())
     }}>Confirmar anomalía</button><button className="button text-button" onClick={() => {
       const comentario = window.prompt('Comentario de revisión:')
       if (comentario?.trim()) void onReview(item.id, 'descartada', comentario.trim())
     }}>Descartar</button></div></div></article>)}
-      {anomalies.length === 0 && <EmptyState title="No hay alertas operativas pendientes" text="Los resultados del modelo de demostración se muestran por separado y no se guardan aquí." />}
-    </div></section>
+    </div></section>}
   </>
 }
 
