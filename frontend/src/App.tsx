@@ -308,6 +308,7 @@ function App() {
   const [activeCanine, setActiveCanine] = useState<number | null>(null)
 
   const admin = user?.role === 'Administrador'
+  const canCreatePlansAndStays = admin || user?.role === 'Personal'
 
   const loadSession = useCallback(async () => {
     try {
@@ -600,7 +601,7 @@ function App() {
             />
           )}
           {page === 'planes' && (
-            <PlansPage plans={plans} stays={stays} canines={canines} admin={admin} error={error} onSave={(payload, planId) => perform(
+            <PlansPage plans={plans} stays={stays} canines={canines} admin={admin} canCreatePlansAndStays={canCreatePlansAndStays} error={error} onSave={(payload, planId) => perform(
               () => api(
                 planId ? `/planes/${planId}/` : '/planes/con-estancia/',
                 {
@@ -1062,11 +1063,12 @@ function CanineForm({ canine, error, onClose, onSave }: {
   )
 }
 
-function PlansPage({ plans, stays, canines, admin, error, onSave, onCreateStay, onReviseStay, onDeactivate }: {
+function PlansPage({ plans, stays, canines, admin, canCreatePlansAndStays, error, onSave, onCreateStay, onReviseStay, onDeactivate }: {
   plans: Plan[]
   stays: Stay[]
   canines: Canine[]
   admin: boolean
+  canCreatePlansAndStays: boolean
   error: string
   onSave: (payload: object, planId?: number) => Promise<boolean>
   onCreateStay: (payload: object) => Promise<boolean>
@@ -1084,7 +1086,7 @@ function PlansPage({ plans, stays, canines, admin, error, onSave, onCreateStay, 
   }
   return (
     <>
-      <PageTitle eyebrow="PLANIFICACIÓN INDIVIDUAL" title="Planes y estancias" description="Programa comidas durante cada estancia. Los cambios futuros quedan versionados y no alteran el historial." action={admin && canines.some((dog) => dog.activo && !withPlan.has(dog.id)) ? <button className="button primary" onClick={() => { setSelected(null); setFormMode('new') }}><Icon name="plus" size={16} /> Nuevo plan y estancia</button> : undefined} />
+      <PageTitle eyebrow="PLANIFICACIÓN INDIVIDUAL" title="Planes y estancias" description="Programa comidas durante cada estancia. Los cambios futuros quedan versionados y no alteran el historial." action={canCreatePlansAndStays && canines.some((dog) => dog.activo && !withPlan.has(dog.id)) ? <button className="button primary" onClick={() => { setSelected(null); setFormMode('new') }}><Icon name="plus" size={16} /> Nuevo plan y estancia</button> : undefined} />
       {formMode === 'new' && <StayPlanWizard
         canines={canines.filter((dog) => dog.activo && !withPlan.has(dog.id))}
         error={error}
@@ -1133,7 +1135,7 @@ function PlansPage({ plans, stays, canines, admin, error, onSave, onCreateStay, 
               })}
               {canineStays.length === 0 && <p className="muted small">Aún no se han programado estancias.</p>}
             </section>
-            {admin && <div className="card-actions"><button className="button secondary" onClick={() => { setSelected(plan); setFormMode('stay'); setSelectedStay(null) }} disabled={!active}>＋ Nueva estancia</button><button className="button text-button" onClick={() => { setSelected(plan); setFormMode('revision') }} disabled={!active}>Nueva versión del alimento</button>{active && <button className="button text-danger" onClick={() => onDeactivate(plan.id)}>Desactivar plan</button>}</div>}
+            <div className="card-actions">{canCreatePlansAndStays && <button className="button secondary" onClick={() => { setSelected(plan); setFormMode('stay'); setSelectedStay(null) }} disabled={!active}>＋ Nueva estancia</button>}{admin && <><button className="button text-button" onClick={() => { setSelected(plan); setFormMode('revision') }} disabled={!active}>Nueva versión del alimento</button>{active && <button className="button text-danger" onClick={() => onDeactivate(plan.id)}>Desactivar plan</button>}</>}</div>
           </article>
         })}
       </div>

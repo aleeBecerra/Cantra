@@ -1,6 +1,6 @@
 # Cantra
 
-Cantra es una aplicación web para la trazabilidad y supervisión de la alimentación de perros en establecimientos de cuidado canino. Permite al personal consultar la agenda diaria y registrar las comidas realizadas; los administradores pueden gestionar usuarios, caninos, restricciones alimentarias, planes y estancias, además de supervisar el historial y los reportes.
+Cantra es una aplicación web para la trazabilidad y supervisión de la alimentación de perros en establecimientos de cuidado canino. Permite al personal consultar la agenda diaria, registrar las comidas realizadas y crear planes y estancias; los administradores también pueden gestionar usuarios, caninos y restricciones alimentarias, además de versionar o desactivar planes y supervisar el historial y los reportes.
 
 La aplicación conserva las versiones de los horarios y el historial de actividades, permite revisar correcciones y exportar reportes a Excel. Incluye una herramienta de apoyo para señalar posibles patrones inusuales mediante Isolation Forest; sus alertas sirven para la supervisión y no constituyen diagnósticos veterinarios ni recomendaciones de dieta.
 

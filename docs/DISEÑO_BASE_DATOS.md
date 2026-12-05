@@ -23,7 +23,7 @@ Las frases siguientes resumen los criterios de aceptación; el informe sigue sie
 | HU03 | Personal registra un canino con identificación y restricciones; campos obligatorios se validan. | Canino, RestricciónCanina; RB03–RB04 |
 | HU04 | Personal consulta y edita la ficha; edición inválida no reemplaza los valores guardados. La prueba menciona peso y restricciones. | Canino, RestricciónCanina; RB03–RB04 |
 | HU05 | Administrador da de baja al canino, impide nuevas actividades y conserva su historial. | Canino, plan, actividad; RB03, RB08, RB17 |
-| HU06 | Administrador registra un plan asociado al canino con alimento, cantidad, horarios y frecuencia; las indicaciones particulares/temporales pertenecen al plan y las restricciones permanentes a la ficha del canino. | Plan, VersiónPlan, HorarioPlan, Canino, RestricciónCanina; RB04–RB07 |
+| HU06 | Administrador o Personal registra un plan asociado al canino con alimento, cantidad, horarios y frecuencia; las indicaciones particulares/temporales pertenecen al plan y las restricciones permanentes a la ficha del canino. | Plan, VersiónPlan, HorarioPlan, Canino, RestricciónCanina; RB04–RB07 |
 | HU07 | Modificaciones y desactivaciones conservan versiones anteriores y quién/cuándo efectuó el cambio. | VersiónPlan, Usuario Django; RB05–RB06 |
 | HU08 | Al iniciar la jornada programada, se genera una actividad pendiente por horario de cada plan activo. | HorarioPlan, Actividad; RB07–RB08 |
 | HU09 | Personal ve actividades del día ordenadas por hora, con estado y filtros. | Actividad; RB09–RB10 |
@@ -599,7 +599,7 @@ Esta es la sección única de reglas consolidadas. “Aplicación” indica vali
 | ID | Regla | Aplicación / base de datos |
 |---|---|---|
 | RB01 | Toda función requiere autenticación; la contraseña se gestiona con hash de Django y no se guarda en Cantra. | Django auth y permisos; RNF01. |
-| RB02 | Administrador gestiona cuentas/planes y baja caninos; Personal registra/edita caninos y ejecuta alimentaciones. Propietarios no tienen cuenta. | Grupos/permisos Django y autorización de endpoints; HU01–HU05. |
+| RB02 | Administrador gestiona cuentas, versiones y baja de planes, y da de baja caninos. Administrador y Personal pueden crear planes y estancias; Personal también registra/edita caninos y ejecuta alimentaciones. Propietarios no tienen cuenta. | Grupos/permisos Django y autorización de endpoints; HU01–HU06. |
 | RB03 | Baja de canino es lógica; no genera actividades futuras. Restricciones se desactivan sin borrar y conservan fecha/actor; ficha, planes y registros históricos se mantienen. | Campos de baja/desactivación, generación filtrada por canino activo y FK protegidas; HU05. |
 | RB04 | Alergias y restricciones permanentes pertenecen a `restriccion_canina`; indicaciones de plan se almacenan en `version_plan`. | FK y tipo de restricción; HU03, HU06. |
 | RB05 | Cada canino tiene como máximo un plan lógico. Las versiones numeradas conservan cada configuración y registran creador/fecha. Modificar contenido crea una nueva versión; no se sobrescriben contenido ni horarios usados. | UNIQUE en `plan.canino_id` y (`plan_id`, `numero_version`); transacción de versionado; HU06–HU07. |

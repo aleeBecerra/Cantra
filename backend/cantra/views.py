@@ -302,7 +302,7 @@ class RestriccionDeactivateView(APIView):
 
 
 class PlanListCreateView(APIView):
-    permission_classes = [AuthenticatedReadOnly]
+    permission_classes = [CantraAuthenticated]
 
     def get(self, request):
         plans = PlanAlimentacion.objects.select_related('canino').prefetch_related(
@@ -314,8 +314,6 @@ class PlanListCreateView(APIView):
         return Response(PlanSerializer(plans, many=True).data)
 
     def post(self, request):
-        if not _admin(request.user):
-            return Response({'detail': 'Se requiere rol Administrador.'}, status=403)
         serializer = PlanVersionInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         canino = Canino.objects.get(pk=request.data.get('canino'), activo=True)
@@ -365,7 +363,7 @@ class PlanDetailView(APIView):
 
 
 class PlanAndStayCreateView(APIView):
-    permission_classes = [AdminOnly]
+    permission_classes = [CantraAuthenticated]
 
     def post(self, request):
         serializer = PlanAndStayInputSerializer(data=request.data)
@@ -398,7 +396,7 @@ class PlanAndStayCreateView(APIView):
 
 
 class EstanciaListCreateView(APIView):
-    permission_classes = [AuthenticatedReadOnly]
+    permission_classes = [CantraAuthenticated]
 
     def get(self, request):
         stays = Estancia.objects.select_related('canino', 'creada_por').prefetch_related(
@@ -409,8 +407,6 @@ class EstanciaListCreateView(APIView):
         return Response(EstanciaSerializer(stays, many=True).data)
 
     def post(self, request):
-        if not _admin(request.user):
-            return Response({'detail': 'Se requiere rol Administrador.'}, status=403)
         serializer = StayCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         values = serializer.validated_data

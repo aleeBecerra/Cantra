@@ -1089,7 +1089,7 @@ class FeedingWorkflowTests(TestCase):
         self.assertEqual(stay.actividades.count(), 2)
 
     @override_settings(ALLOWED_HOSTS=['testserver'])
-    def test_stay_api_enforces_admin_writes_and_persists_empty_day_exception(self):
+    def test_staff_can_create_stays_but_admin_only_can_revise_schedule(self):
         today = timezone.localdate()
         start = today + timedelta(days=1)
         self.create_stay(start, start + timedelta(days=2))
@@ -1106,8 +1106,23 @@ class FeedingWorkflowTests(TestCase):
             'horario_general': ['08:00:00'],
             'excepciones': [],
         }
-        self.assertEqual(client.post('/api/estancias/', payload, format='json').status_code, 403)
+        create_response = client.post('/api/estancias/', payload, format='json')
+        self.assertEqual(create_response.status_code, 201)
+        self.assertEqual(create_response.data['creada_por'], self.user.pk)
         self.assertEqual(client.get('/api/estancias/').status_code, 200)
+        self.assertEqual(
+            client.put(
+                f'/api/estancias/{existing_stay.id}/',
+                {
+                    'fecha_ingreso': start.isoformat(),
+                    'fecha_salida': (start + timedelta(days=2)).isoformat(),
+                    'horario_general': ['09:00:00'],
+                    'excepciones': [],
+                },
+                format='json',
+            ).status_code,
+            403,
+        )
 
         admin_group, _ = Group.objects.get_or_create(name='Administrador')
         self.admin.groups.add(admin_group)
@@ -1176,14 +1191,14 @@ class FeedingWorkflowTests(TestCase):
         self.assertEqual(response.data['versiones_horario'][0]['excepciones'][0]['horarios'], [])
 
     @override_settings(ALLOWED_HOSTS=['testserver'])
-    def test_plan_and_initial_stay_can_be_created_atomically_by_the_api(self):
+    def test_staff_can_create_plan_and_initial_stay_atomically_through_the_api(self):
         today = timezone.localdate()
         start = today + timedelta(days=1)
         canine = Canino.objects.create(nombre=f'Kira-{uuid4().hex[:8]}')
-        admin_group, _ = Group.objects.get_or_create(name='Administrador')
-        self.admin.groups.add(admin_group)
+        staff_group, _ = Group.objects.get_or_create(name='Personal')
+        self.user.groups.add(staff_group)
         client = APIClient()
-        client.force_authenticate(user=self.admin)
+        client.force_authenticate(user=self.user)
         weekly_hours = [
             {'dia_semana_iso': weekday, 'hora_local': hour}
             for weekday in range(1, 8)
@@ -1212,11 +1227,30 @@ class FeedingWorkflowTests(TestCase):
 
         self.assertEqual(response.status_code, 201)
         self.assertTrue(PlanAlimentacion.objects.filter(canino=canine).exists())
+        self.assertEqual(response.data['plan']['versiones'][0]['creada_por'], self.user.pk)
         self.assertEqual(response.data['estancia']['canino'], canine.id)
+        self.assertEqual(response.data['estancia']['creada_por'], self.user.pk)
         self.assertEqual(
             response.data['estancia']['versiones_horario'][0]['excepciones'][0]['horarios'],
             [],
         )
+
+        second_canine = Canino.objects.create(nombre=f'Milo-{uuid4().hex[:8]}')
+        response = client.post(
+            '/api/planes/',
+            {
+                'canino': second_canine.id,
+                'tipo_alimento': 'Alimento balanceado',
+                'cantidad': '0.200',
+                'unidad': 'kg',
+                'horarios': [
+                    {'dia_semana_iso': start.isoweekday(), 'hora_local': '08:00:00'},
+                ],
+            },
+            format='json',
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['versiones'][0]['creada_por'], self.user.pk)
 
 
 class ScoringFailureIsolationTests(TransactionTestCase):
