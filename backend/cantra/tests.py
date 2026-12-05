@@ -850,6 +850,33 @@ class FeedingWorkflowTests(TestCase):
         self.assertEqual(client.get('/api/auth/me/').data['user']['role'], 'Personal')
         self.assertEqual(client.get('/api/usuarios/').status_code, 403)
 
+    def test_inactive_account_message_requires_the_correct_password(self):
+        self.user.is_active = False
+        self.user.save(update_fields=['is_active'])
+        client = APIClient()
+
+        inactive_response = client.post(
+            '/api/auth/login/',
+            {'username': self.user.username, 'password': 'safe-test-password'},
+            format='json',
+        )
+        self.assertEqual(inactive_response.status_code, 403)
+        self.assertEqual(
+            inactive_response.data['detail'],
+            'La cuenta está desactivada. Contacta al administrador.',
+        )
+
+        invalid_response = client.post(
+            '/api/auth/login/',
+            {'username': self.user.username, 'password': 'wrong-password'},
+            format='json',
+        )
+        self.assertEqual(invalid_response.status_code, 400)
+        self.assertEqual(
+            invalid_response.data['detail'],
+            'Usuario o contraseña incorrectos.',
+        )
+
     @override_settings(ALLOWED_HOSTS=['testserver'])
     def test_canine_creation_saves_restrictions_with_the_profile(self):
         admin_group, _ = Group.objects.get_or_create(name='Administrador')

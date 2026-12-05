@@ -125,14 +125,30 @@ class LoginView(APIView):
     def post(self, request):
         username = request.data.get('username', '')
         password = request.data.get('password', '')
-        user = authenticate(request, username=username, password=password)
-        if user is None:
+        if not isinstance(username, str) or not isinstance(password, str):
             return Response(
                 {'detail': 'Usuario o contraseña incorrectos.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if not user.is_active:
-            return Response({'detail': 'La cuenta está inactiva.'}, status=status.HTTP_403_FORBIDDEN)
+        user = authenticate(request, username=username, password=password)
+        if user is None:
+            try:
+                inactive_user = User._default_manager.get_by_natural_key(username)
+            except User.DoesNotExist:
+                inactive_user = None
+            if (
+                inactive_user
+                and not inactive_user.is_active
+                and inactive_user.check_password(password)
+            ):
+                return Response(
+                    {'detail': 'La cuenta está desactivada. Contacta al administrador.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            return Response(
+                {'detail': 'Usuario o contraseña incorrectos.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         if not user.is_superuser and not user.groups.filter(
             name__in=['Administrador', 'Personal']
         ).exists():
