@@ -188,7 +188,6 @@ type SyntheticDemo = {
   }>
 }
 
-const SYNTHETIC_DEMO_MODEL_ID = 'synthetic-demo'
 type EvaluationSnapshot = {
   id: number
   score_id: number
@@ -1560,11 +1559,7 @@ function AnomaliesPage({ anomalies, models, configuration, syntheticDemo, operat
   const [snapshotRefresh, setSnapshotRefresh] = useState(0)
 
   useEffect(() => {
-    if (syntheticDemo && !modelId) setModelId(SYNTHETIC_DEMO_MODEL_ID)
-  }, [syntheticDemo, modelId])
-
-  useEffect(() => {
-    if (!modelId || modelId === SYNTHETIC_DEMO_MODEL_ID) {
+    if (!modelId) {
       setSnapshots([])
       setSelected([])
       return
@@ -1584,7 +1579,16 @@ function AnomaliesPage({ anomalies, models, configuration, syntheticDemo, operat
   }, [modelId, snapshotRefresh])
 
   const selectedModel = models.find((model) => String(model.id) === modelId)
-  const syntheticSelected = modelId === SYNTHETIC_DEMO_MODEL_ID
+  const enteredActivities = syntheticDemo?.entered_activities ?? []
+  const demoAnomalyCount = enteredActivities.filter((activity) => activity.predicted_anomaly).length
+  const demoUsualCount = enteredActivities.length - demoAnomalyCount
+  const delayedActivities = enteredActivities.filter((activity) => activity.deviation_minutes > 0)
+  const averageDelay = delayedActivities.length
+    ? delayedActivities.reduce((total, activity) => total + activity.deviation_minutes, 0) / delayedActivities.length
+    : null
+  const maximumDelay = delayedActivities.length
+    ? Math.max(...delayedActivities.map((activity) => activity.deviation_minutes))
+    : null
 
   return <>
     <PageTitle eyebrow="SUPERVISIÓN ASISTIDA" title="Alertas y modelos" description="Las alertas operativas y las posibles anomalías de IA se muestran por separado." />
@@ -1646,8 +1650,8 @@ function AnomaliesPage({ anomalies, models, configuration, syntheticDemo, operat
       </tbody></table></div>
     </section>}
     <section className="content-card evaluation-card">
-      <div><strong>Evaluar modelo</strong><p className="muted small">{syntheticSelected ? 'La opción de demo muestra las métricas de su prueba sintética.' : 'Solo se usan snapshots revisados por un administrador.'}</p></div>
-      <div className="evaluation-controls">
+      <div><strong>Evaluar modelo operativo</strong><p className="muted small">Solo se usan snapshots revisados por un administrador; las métricas de demo se muestran por separado.</p></div>
+      {models.length > 0 && <div className="evaluation-controls">
         <select value={modelId} onChange={(event) => {
           setModelId(event.target.value)
           setSnapshots([])
@@ -1656,23 +1660,22 @@ function AnomaliesPage({ anomalies, models, configuration, syntheticDemo, operat
           setEvaluationError('')
         }}>
           <option value="">Selecciona versión de modelo</option>
-          {syntheticDemo && <option value={SYNTHETIC_DEMO_MODEL_ID}>Isolation Forest {syntheticDemo.model_version} · Demo sintética</option>}
           {models.map((model) => <option value={model.id} key={model.id}>{model.version} · {model.estado}</option>)}
         </select>
-        {!syntheticSelected && <button className="button primary" disabled={!selected.length || selectedModel?.estado === 'insuficiente'} onClick={async () => {
+        <button className="button primary" disabled={!selected.length || selectedModel?.estado === 'insuficiente'} onClick={async () => {
           setEvaluationError('')
           try {
             setEvaluationResult(await onEvaluate(Number(modelId), selected))
           } catch (reason) {
             setEvaluationError(reason instanceof Error ? reason.message : 'No se pudo evaluar el modelo.')
           }
-        }}>Evaluar {selected.length} seleccionados</button>}
-      </div>
-      {syntheticSelected && syntheticDemo && <div className="evaluation-result evaluation-provisional"><strong>Evaluación de prueba sintética · {syntheticDemo.test_records} registros</strong><span>Precisión: {(syntheticDemo.metrics.precision * 100).toFixed(1)}%</span><span>Recall: {(syntheticDemo.metrics.recall * 100).toFixed(1)}%</span><span>Exactitud: {(syntheticDemo.metrics.accuracy * 100).toFixed(1)}%</span><small>Estas métricas usan datos generados; no demuestran el rendimiento con datos reales.</small></div>}
+        }}>Evaluar {selected.length} seleccionados</button>
+      </div>}
+      {models.length === 0 && <p className="muted small">No hay modelos operativos para evaluar. Los resultados de la demostración aparecen por separado.</p>}
       {selectedModel?.estado === 'insuficiente' && <p className="muted small">Esta versión no tiene datos suficientes ni una partición de prueba validable; no se puede evaluar o activar.</p>}
       {evaluationError && <p className="alert error">{evaluationError}</p>}
       {evaluationResult && <div className={`evaluation-result ${evaluationResult.metricas_confiables ? '' : 'evaluation-provisional'}`}><strong>Evaluación #{evaluationResult.id} · {evaluationResult.metricas_confiables ? 'Muestra suficiente' : 'Métricas no concluyentes'}</strong><span>Precisión: {evaluationResult.precision?.toFixed(3) ?? 'No disponible'}</span><span>Recall: {evaluationResult.recall?.toFixed(3) ?? 'No disponible'}</span><span>F1: {evaluationResult.f1?.toFixed(3) ?? 'No disponible'}</span><span>Exactitud balanceada: {evaluationResult.balanced_accuracy?.toFixed(3) ?? 'No disponible'}</span><span>ROC AUC: {evaluationResult.roc_auc?.toFixed(3) ?? 'No disponible'}</span><small>{evaluationResult.cantidad_etiquetados} etiquetas de {evaluationResult.cantidad_registros} registros · {evaluationResult.motivo_confiabilidad}</small></div>}
-      {modelId && !syntheticSelected && snapshots.length === 0 && <p className="muted small">No hay snapshots revisados disponibles para esta versión.</p>}
+      {modelId && snapshots.length === 0 && <p className="muted small">No hay snapshots revisados disponibles para esta versión.</p>}
       {snapshots.length > 0 && <div className="candidate-snapshot-list">{snapshots.map((snapshot) => <article className="candidate-snapshot-row" key={snapshot.id}><label><input type="checkbox" checked={selected.includes(snapshot.id)} onChange={(event) => setSelected(event.target.checked ? [...selected, snapshot.id] : selected.filter((id) => id !== snapshot.id))} />#{snapshot.id} · Actividad #{snapshot.actividad_id} · {snapshot.canino}</label><span className={`status ${snapshot.clasificacion === 'posible_anomalia' ? 'retrasada' : 'neutral'}`}>{snapshot.clasificacion === 'posible_anomalia' ? 'Posible anomalía' : 'Habitual'}</span><small>Puntuación {snapshot.puntuacion.toFixed(4)} · {snapshot.decision ? `Revisión: ${snapshot.decision}` : 'Sin revisión'}</small>{selectedModel?.estado === 'candidato' && !snapshot.decision && <div className="card-actions"><button className="button secondary" onClick={async () => { if (await onReview(snapshot.score_id, 'confirmada', 'Etiqueta humana para evaluación del candidato.')) setSnapshotRefresh((value) => value + 1) }}>Marcar anomalía</button><button className="button text-button" onClick={async () => { if (await onReview(snapshot.score_id, 'descartada', 'Etiqueta humana para evaluación del candidato.')) setSnapshotRefresh((value) => value + 1) }}>Marcar habitual</button></div>}</article>)}</div>}
     </section>
     {syntheticDemo && <section className="content-card synthetic-demo-card">
@@ -1680,6 +1683,14 @@ function AnomaliesPage({ anomalies, models, configuration, syntheticDemo, operat
       {syntheticDemo.demo_mode
         ? <p className="muted small">Se analiza cada comida ejecutada que tenga un snapshot de características. Una demora operativa no implica automáticamente una anomalía de IA.</p>
         : <p className="muted small">El análisis de comidas ingresadas está desactivado para esta instalación.</p>}
+      {syntheticDemo.demo_mode && <div className="synthetic-demo-metrics">
+        <div><small>Comidas analizadas</small><strong>{enteredActivities.length}</strong></div>
+        <div><small>Posibles anomalías IA</small><strong>{demoAnomalyCount}</strong></div>
+        <div><small>Clasificadas habituales</small><strong>{demoUsualCount}</strong></div>
+        <div><small>Comidas con retraso</small><strong>{delayedActivities.length}</strong></div>
+        <div><small>Retraso promedio · tardías</small><strong>{averageDelay === null ? '—' : `${averageDelay.toFixed(1)} min`}</strong></div>
+        <div><small>Mayor retraso</small><strong>{maximumDelay === null ? '—' : `${maximumDelay.toFixed(1)} min`}</strong></div>
+      </div>}
       {syntheticDemo.demo_mode && syntheticDemo.entered_activities.length > 0
         ? <div className="synthetic-demo-table-wrap"><table className="synthetic-demo-table"><thead><tr><th>Comida</th><th>Estado</th><th>Programada</th><th>Desvío (min)</th><th>Puntuación</th><th>Resultado IA · Demo</th></tr></thead><tbody>
           {syntheticDemo.entered_activities.map((activity) => <tr key={activity.activity_id}>
