@@ -2,6 +2,7 @@ from datetime import time, timedelta
 from decimal import Decimal
 from io import StringIO
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -45,6 +46,7 @@ from .services import (
     review_anomaly,
     train_anomaly_model,
 )
+from .synthetic_model import FEATURE_NAMES, predict_synthetic_snapshots
 from .synthetic_model import (
     FEATURE_NAMES,
     generate_synthetic_records,
@@ -1315,6 +1317,7 @@ class SyntheticAnomalyDemoTests(TestCase):
             password='safe-test-password',
         )
 
+    @override_settings(CANTRA_SYNTHETIC_DEMO_MODE=False)
     def test_demo_endpoint_returns_test_predictions_without_changing_operational_records(self):
         client = APIClient()
         client.force_authenticate(user=self.admin)
@@ -1329,8 +1332,11 @@ class SyntheticAnomalyDemoTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.data['demo_only'])
+        self.assertFalse(response.data['demo_mode'])
         self.assertEqual(response.data['test_records'], 60)
         self.assertEqual(response.data['predicted_anomalies'], 9)
+        self.assertEqual(response.data['entered_activities_analyzed'], 0)
+        self.assertEqual(response.data['entered_activities'], [])
         self.assertFalse(response.data['metrics']['real_world_reliable'])
         self.assertEqual(len(response.data['activities']), 60)
         self.assertEqual(before_counts, (
@@ -1339,6 +1345,72 @@ class SyntheticAnomalyDemoTests(TestCase):
             PuntuacionAnomalia.objects.count(),
             ActividadAlimentacion.objects.count(),
         ))
+
+    @override_settings(CANTRA_SYNTHETIC_DEMO_MODE=True)
+    def test_demo_endpoint_scores_latest_executed_app_snapshot_without_saving_it(self):
+        client = APIClient()
+        client.force_authenticate(user=self.admin)
+        activity = SimpleNamespace(
+            canino=SimpleNamespace(nombre='Nube'),
+            programada_para=timezone.now(),
+            estado=ActividadAlimentacion.Estado.REALIZADA,
+        )
+        earlier = SimpleNamespace(
+            actividad_id=42,
+            numero_snapshot=1,
+            id=100,
+            actividad=activity,
+            valores={'temporal_offset_minutes': 5.0},
+        )
+        latest = SimpleNamespace(
+            actividad_id=42,
+            numero_snapshot=2,
+            id=101,
+            actividad=activity,
+            valores={'temporal_offset_minutes': 75.0},
+        )
+        before_counts = (
+            ModeloAnomalia.objects.count(),
+            SnapshotCaracteristicas.objects.count(),
+            PuntuacionAnomalia.objects.count(),
+        )
+
+        with patch('cantra.views.SnapshotCaracteristicas.objects.filter') as filter_snapshots:
+            filter_snapshots.return_value.select_related.return_value.order_by.return_value = [
+                earlier,
+                latest,
+            ]
+            with patch(
+                'cantra.views.predict_synthetic_snapshots',
+                return_value=[{'score': -0.2, 'predicted_anomaly': True}],
+            ) as predict_snapshots:
+                response = client.get('/api/anomalias/demo/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data['demo_mode'])
+        self.assertEqual(response.data['entered_activities_analyzed'], 1)
+        self.assertEqual(response.data['entered_activities'][0]['activity_id'], 42)
+        self.assertEqual(response.data['entered_activities'][0]['canino_nombre'], 'Nube')
+        self.assertTrue(response.data['entered_activities'][0]['predicted_anomaly'])
+        predict_snapshots.assert_called_once_with([latest])
+        self.assertEqual(before_counts, (
+            ModeloAnomalia.objects.count(),
+            SnapshotCaracteristicas.objects.count(),
+            PuntuacionAnomalia.objects.count(),
+        ))
+
+    def test_synthetic_predictor_scores_a_snapshot_with_the_model_schema(self):
+        snapshot = SimpleNamespace(
+            version_esquema=ModeloAnomalia.VERSION_ESQUEMA,
+            valores=dict(zip(FEATURE_NAMES, [1.0, 8.0, 0.0, 200.0, 1.0, 5.0, 5.0])),
+        )
+
+        prediction = predict_synthetic_snapshots([snapshot])
+
+        self.assertEqual(len(prediction), 1)
+        self.assertEqual(set(prediction[0]), {'score', 'predicted_anomaly'})
+        self.assertIsInstance(prediction[0]['score'], float)
+        self.assertIsInstance(prediction[0]['predicted_anomaly'], bool)
 
     def test_demo_endpoint_is_restricted_to_administrators(self):
         client = APIClient()

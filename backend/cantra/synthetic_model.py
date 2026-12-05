@@ -237,3 +237,33 @@ def predict_synthetic_test_set():
         )
 
     return manifest, evaluation, testing, scores, predictions
+
+
+def predict_synthetic_snapshots(snapshots):
+    snapshots = list(snapshots)
+    if not snapshots:
+        return []
+
+    estimator, manifest, _ = load_synthetic_bundle()
+    if any(
+        snapshot.version_esquema != FEATURE_SCHEMA_VERSION
+        or not isinstance(snapshot.valores, dict)
+        or set(snapshot.valores) != set(FEATURE_NAMES)
+        for snapshot in snapshots
+    ):
+        raise ValidationError(
+            'Los registros de la demostración no coinciden con el esquema del modelo sintético.'
+        )
+
+    features = np.asarray(
+        [[snapshot.valores[name] for name in FEATURE_NAMES] for snapshot in snapshots],
+        dtype=float,
+    )
+    scores = estimator.decision_function(features)
+    return [
+        {
+            'score': float(score),
+            'predicted_anomaly': bool(score < manifest['threshold']),
+        }
+        for score in scores
+    ]

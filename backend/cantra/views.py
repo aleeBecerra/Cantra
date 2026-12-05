@@ -67,7 +67,7 @@ from .services import (
     train_anomaly_model,
     user_has_role,
 )
-from .synthetic_model import predict_synthetic_test_set
+from .synthetic_model import predict_synthetic_snapshots, predict_synthetic_test_set
 
 
 User = get_user_model()
@@ -727,6 +727,32 @@ class SyntheticAnomalyDemoView(APIView):
     def get(self, request):
         try:
             manifest, evaluation, records, scores, predictions = predict_synthetic_test_set()
+            entered_activities = []
+            if settings.CANTRA_SYNTHETIC_DEMO_MODE:
+                snapshots = SnapshotCaracteristicas.objects.filter(
+                    version_esquema=ModeloAnomalia.VERSION_ESQUEMA,
+                    actividad__ejecutada_en__isnull=False,
+                ).select_related(
+                    'actividad__horario_plan__version_plan__plan__canino',
+                    'actividad__estancia__canino',
+                    'actividad__version_plan_snapshot__plan__canino',
+                ).order_by('actividad_id', 'numero_snapshot', 'id')
+                latest_by_activity = {}
+                for snapshot in snapshots:
+                    latest_by_activity[snapshot.actividad_id] = snapshot
+                app_snapshots = list(latest_by_activity.values())
+                app_predictions = predict_synthetic_snapshots(app_snapshots)
+                entered_activities = [
+                    {
+                        'activity_id': snapshot.actividad_id,
+                        'canino_nombre': snapshot.actividad.canino.nombre,
+                        'programada_para': snapshot.actividad.programada_para,
+                        'estado': snapshot.actividad.estado,
+                        'deviation_minutes': snapshot.valores['temporal_offset_minutes'],
+                        **prediction,
+                    }
+                    for snapshot, prediction in zip(app_snapshots, app_predictions)
+                ]
         except (DjangoValidationError, OSError, ValueError, KeyError) as exc:
             raise SyntheticDemoUnavailable(
                 f'No se pudo ejecutar la demostración sintética: {exc}'
@@ -734,6 +760,7 @@ class SyntheticAnomalyDemoView(APIView):
 
         return Response({
             'demo_only': True,
+            'demo_mode': settings.CANTRA_SYNTHETIC_DEMO_MODE,
             'model_version': manifest['model_version'],
             'feature_schema_version': manifest['feature_schema_version'],
             'threshold': manifest['threshold'],
@@ -741,6 +768,8 @@ class SyntheticAnomalyDemoView(APIView):
             'calibration_records': manifest['partition_counts']['calibration'],
             'test_records': len(records),
             'predicted_anomalies': sum(predictions),
+            'entered_activities_analyzed': len(entered_activities),
+            'entered_activities': entered_activities,
             'metrics': {
                 'accuracy': evaluation['accuracy'],
                 'balanced_accuracy': evaluation['balanced_accuracy'],

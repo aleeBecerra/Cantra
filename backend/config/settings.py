@@ -40,6 +40,19 @@ def _positive_int_setting(name, default):
     return value
 
 
+def _boolean_setting(name, default=False):
+    value = os.getenv(name, str(default)).strip().lower()
+    if value in {'1', 'true', 'yes', 'on'}:
+        return True
+    if value in {'0', 'false', 'no', 'off'}:
+        return False
+    raise ImproperlyConfigured(f'{name} must be a boolean value.')
+
+
+CANTRA_SYNTHETIC_DEMO_MODE = _boolean_setting(
+    'CANTRA_SYNTHETIC_DEMO_MODE',
+    default=True,
+)
 CANTRA_ML_MIN_TRAINING_ACTIVITIES = _positive_int_setting(
     'CANTRA_ML_MIN_TRAINING_ACTIVITIES',
     100,
